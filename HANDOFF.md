@@ -41,9 +41,12 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   Artifact read(`path`)로 받아 `page.html`·`rounds/*.html` 로 되돌리고, 사진은 `img/` 에 있는 것을 그대로 둔 채
   새 사진만 `tools/review_page.py img` → `build` → 같은 url 로 publish (새 사진·새 조각만 `files` 에).
 - AI 루틴 대시보드 기획안(2026-12-11, **승인 기다림 — 아직 만든 것 없음**): https://claude.ai/artifact/WNkHAe1tev8t3sCzQuyLQg
-  Aside 루틴(무료 3개·PC 켜져 있어야 함)을 보완하는 서버형 루틴 대시보드. 9단계·약 26시간. 사장님이 정할 것 5가지
-  (①17번으로 둘지 ②AI 연결 방식 ③Dust 가 무엇인지 ④발행은 사람이 ⑤Cloud Run)의 답을 받은 뒤 1단계부터.
-  단계가 끝날 때마다 그 문서 6장 표의 상태를 고친다. 원본은 `src/page.txt`, `src/rounds/01-기획안.txt`.
+  Aside 루틴(무료 3개·PC 켜져 있어야 함)을 보완하는 서버형 루틴 대시보드. 8단계·약 26시간.
+  확정(2회차): **17번 프로그램**, Cloud Run, AI 계정은 [+ 추가]로 제한 없이 + AI 별 «업무 지시서»
+  (예: 조사=Gemini, 이미지=나노바나나, 동영상=Grok). «Dust» 는 **Claude Duet** 이었다 — Claude 연결 문(MCP) 하나로
+  대화창·Duet 이 함께 붙는다. 블로그 발행: 대시보드는 «발행 대기» 목록까지, 올리는 손은 사장님의 Aside·확장 프로그램
+  (대시보드에 로그인 화면을 누르는 기능은 넣지 않는다). **1단계(뼈대·화면 틀) 시작 허락을 기다리는 중.**
+  단계가 끝날 때마다 그 문서의 단계표 상태를 고친다. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.
 
 ## 로컬 화면 시험 (진짜 AI 없이)
