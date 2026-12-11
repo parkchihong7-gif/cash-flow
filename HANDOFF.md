@@ -72,6 +72,12 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   정해 둔 대화방만, 승인 없음), `python cli.py serve`(문 둘, 열쇠 서로 달라야 함). 시험 133개. 로컬 서버를 브라우저로 열어
   [올렸습니다]·[결과 보내기] 까지 확인. **미확인: 실제 Aside 가 쪽지를 읽고 단추를 누르는지, 실제 텔레그램**(이 환경에서
   api.telegram.org 가 안 열림). 휴대폰 폭에서 명령·실행 기록·AI 표가 가로로 넘침(8단계).
+  **8단계 완료(2026-12-11, 공용 수정 허락 받음)**: `routine_hub/mount.py`(대시보드 위에 `/mcp`·`/hook`, 열쇠로 지킴),
+  `routine_hub/keep.py`(hub.db 를 버킷 `<칸>/routine-hub/hub.db` 에 보관 — `core/gcsstate` 는 안 고침), `POST /hook/<열쇠>/tick`,
+  `dashboard/app.py` 의 `PRODUCT_DOORS`(17번만), `console_base.html` 의 `app-<id>` 표시와 style.css 끝의 17번 전용 휴대폰 표 규칙,
+  `deploy/루틴허브.sh`(열쇠·예약기·AI 키). 시험 141개, 휴대폰 390px 넘침 전 탭 0. 전체 시험 실패 81건은 모두 다른 번호의
+  `data/` 파일 없음(기존). **실제 배포·실제 AI 키·Aside·텔레그램·claude.ai 커넥터·Cloud Scheduler 는 미확인** — 사장님이
+  올린 뒤 `docs/admin.md` «처음 올린 뒤 확인할 것» 표대로 본다. (아래는 8단계 전의 메모)
   다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
   깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.

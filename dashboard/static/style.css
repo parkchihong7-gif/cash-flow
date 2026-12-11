@@ -679,3 +679,13 @@ table.trouble td:first-child { width: 34%; }
   padding: 16px 18px; background: var(--bg); border: 1px solid var(--line);
   border-radius: 8px; }
 .mailpreview > :first-child { margin-top: 0; }
+
+/* 17번(AI 루틴 대시보드) — 휴대폰에서 넓은 표가 화면을 밀지 않게, 표 안에서만 옆으로 민다.
+   다른 번호의 화면은 건드리지 않으려고 이 프로그램에만 건다. */
+@media (max-width: 720px) {
+  .app-routine-hub table.ptable { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .app-routine-hub table.ptable th, .app-routine-hub table.ptable td { min-width: 96px; word-break: keep-all; }
+  .app-routine-hub .plines li, .app-routine-hub .help { overflow-wrap: anywhere; }
+  .app-routine-hub .pnote strong { white-space: normal; }
+  .app-routine-hub .pnote, .app-routine-hub code { overflow-wrap: anywhere; }
+}

@@ -188,7 +188,7 @@ def _wake_notes(store: Store) -> list[Note]:
     if not last:
         return [Note("아직 한 번도 깨운 적이 없습니다",
                      "예약 루틴은 **1분마다 깨워 주는 신호**가 있어야 돕니다. 서버에서 "
-                     "`python cli.py tick --loop` 를 켜 두거나, 클라우드 예약기가 깨우게 합니다(8단계에서 연결). "
+                     "`python cli.py tick --loop` 를 켜 둡니다. 클라우드에서는 `bash deploy/루틴허브.sh` 가 예약기를 붙여 줍니다. "
                      "그 전에는 아래 **루틴 다루기 → 지금 돌리기** 로 돌려 볼 수 있습니다.", tone="warn")]
     try:
         gap = (schedule.now() - schedule.datetime.strptime(last, "%Y-%m-%d %H:%M")).total_seconds() / 60
@@ -197,7 +197,7 @@ def _wake_notes(store: Store) -> list[Note]:
     if live and gap > 5:
         return [Note(f"깨우는 신호가 {gap:.0f}분째 없습니다",
                      f"마지막 {last}. 예약 루틴 {len(live)}개가 돌지 못하고 있습니다. "
-                     "서버의 깨우기(`python cli.py tick --loop`)가 살아 있는지 보세요.", tone="bad")]
+                     "집 PC 라면 `python cli.py tick --loop`, 클라우드라면 Cloud Scheduler 의 `routine-hub-tick` 이 살아 있는지 보세요.", tone="bad")]
     return [Note(f"마지막으로 깨운 때 {last} (한국 시각)",
                  "1분마다 깨워, 돌 차례인 루틴만 돌립니다. 같은 때를 두 번 돌리지 않습니다.", tone="ok")]
 
@@ -583,11 +583,12 @@ def _door_panel() -> Panel:
                  "Claude 설정의 MCP 서버(커넥터)에 **명령** `python`, **인수** `cli.py mcp`, "
                  f"**작업 폴더** 이 저장소의 `{folder}` 를 넣습니다. Claude Code 라면 그 폴더에서 "
                  "`claude mcp add routine-hub -- python cli.py mcp`. PC 가 켜져 있을 때만 붙습니다."),
-            Note("② 웹 주소로 붙이기 — claude.ai 대화창 · Duet (8단계에서 클라우드에 올린 뒤)",
-                 "서버에 `ROUTINE_HUB_MCP_TOKEN`(24자 이상의 열쇠)을 넣고 `python cli.py mcp --http` 를 켜면 "
+            Note("② 웹 주소로 붙이기 — claude.ai 대화창 · Duet (클라우드에 올린 뒤)",
+                 "클라우드에서는 Cloud Shell 에서 `bash deploy/루틴허브.sh` 한 줄이 열쇠를 만들고 문 주소를 보여 줍니다. "
+                 "집 PC 서버라면 `ROUTINE_HUB_MCP_TOKEN`(24자 이상의 열쇠)을 넣고 `python cli.py mcp --http` 를 켭니다. "
                  "`https://<서버>/mcp/<열쇠>` 가 문 주소입니다. 이 주소를 Claude 설정 → 커넥터 → «맞춤 커넥터 추가» 에 "
                  "넣습니다. **주소 자체가 열쇠**이니 채팅·문서에 붙여 넣지 마세요. "
-                 "claude.ai·Duet 에서 실제로 붙는지는 클라우드에 올린 뒤 사장님 계정으로 확인해야 합니다.",
+                 "claude.ai·Duet 에서 실제로 붙는지는 사장님 계정으로 확인해야 합니다(만든 쪽에서는 확인하지 못했습니다).",
                  tone="warn"),
         ],
         table=Table(headers=["할 수 있는 일", "종류", "도구 이름"], rows=rows))
@@ -629,8 +630,8 @@ def _aside_panel(store: Store) -> Panel:
         notes=[
             Note("① 서버에 PC 문 열기",
                  "서버 비밀 저장소에 `ROUTINE_HUB_HOOK_TOKEN`(24자 이상, Claude 연결 문과 **다른** 열쇠)을 넣고 "
-                 "`python cli.py serve` 를 켭니다. PC 문 주소는 `https://<서버>/hook/<열쇠>/queue` 입니다. "
-                 "**주소가 곧 열쇠**이니 채팅·문서에 붙여 넣지 마세요. (클라우드에 올리는 것은 8단계)"),
+                 "`python cli.py serve` 를 켭니다(클라우드에서는 `bash deploy/루틴허브.sh` 가 대신 해 줍니다). PC 문 주소는 `https://<서버>/hook/<열쇠>/queue` 입니다. "
+                 "**주소가 곧 열쇠**이니 채팅·문서에 붙여 넣지 마세요."),
             Note("② Aside 에 루틴 하나 만들기 — 아래 글을 그대로 붙여 넣고 [PC 문 주소] 만 바꿉니다",
                  ASIDE_ROUTINE.replace("\n", " ")),
             Note(f"하루 발행 편수를 서버가 지킵니다 — 오늘 남은 편수 {left}편",
