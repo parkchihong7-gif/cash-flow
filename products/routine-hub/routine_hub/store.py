@@ -1,0 +1,298 @@
+"""저장소 — AI 계정·루틴·실행 기록·승인함을 SQLite 한 파일에 둔다.
+
+지키는 것
+---------
+
+* **개수 제한이 없다.** AI 계정도 루틴도 표에 줄을 더할 뿐이다. 세는 곳도 막는 곳도 없다.
+* **승인에는 이름이 든다.** 이름 없는 승인은 자동 승인과 다르지 않다(2번과 같은 규칙).
+* **발행 대기 = 승인된 것뿐.** 승인 없이 발행 대기로 가는 길이 코드에 없다.
+* **키·비밀번호를 여기 적지 않는다.** AI 계정 줄에는 «어느 환경변수에 키가 있는지»
+  이름만 둔다. 값은 서버 비밀 저장소에만 있다.
+* 예시 줄은 `example=1` 로 표시해 한 번에 지울 수 있다.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+from .tasks import ALWAYS_REVIEW, CONNECT, split_tasks
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+
+
+def default_path() -> Path:
+    """`ROUTINE_HUB_DB` 가 있으면 그곳, 없으면 상품 폴더의 data/hub.db (git 에 안 올라감)."""
+    return Path(os.environ.get("ROUTINE_HUB_DB") or BASE_DIR / "data" / "hub.db")
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS providers(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, vendor TEXT DEFAULT '',
+  connect TEXT NOT NULL DEFAULT 'api', plan TEXT NOT NULL DEFAULT 'paid',
+  model TEXT DEFAULT '', env_key TEXT DEFAULT '',
+  tasks TEXT DEFAULT '', instructions TEXT DEFAULT '',
+  daily_limit INTEGER DEFAULT 0, monthly_won INTEGER DEFAULT 0,
+  fallback TEXT DEFAULT '', enabled INTEGER DEFAULT 1,
+  status TEXT DEFAULT 'unchecked', example INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS routines(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, cadence TEXT DEFAULT 'daily',
+  at TEXT DEFAULT '', steps TEXT DEFAULT '[]', deliver TEXT DEFAULT '',
+  needs_approval INTEGER DEFAULT 1, enabled INTEGER DEFAULT 1,
+  example INTEGER DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS runs(
+  id INTEGER PRIMARY KEY, routine_id INTEGER, title TEXT, source TEXT DEFAULT '화면',
+  started TEXT, seconds REAL DEFAULT 0, provider TEXT DEFAULT '',
+  cost_won INTEGER DEFAULT 0, status TEXT DEFAULT 'waiting', note TEXT DEFAULT '',
+  example INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS approvals(
+  id INTEGER PRIMARY KEY, routine_id INTEGER, title TEXT NOT NULL, body TEXT DEFAULT '',
+  provider TEXT DEFAULT '', status TEXT DEFAULT 'draft', approved_by TEXT DEFAULT '',
+  note TEXT DEFAULT '', example INTEGER DEFAULT 0, created TEXT, decided TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+"""
+
+CADENCE = {"daily": "매일", "weekly": "매주", "hourly": "매시간", "manual": "손으로"}
+RUN_STATUS = {"ok": "성공", "failed": "실패", "waiting": "기다림", "running": "도는 중"}
+APPROVAL_STATUS = {"draft": "승인 기다림", "approved": "발행 대기",
+                   "rejected": "버림", "published": "발행함"}
+DEFAULT_SETTINGS = {"monthly_budget_won": "50000", "ai_label": "1", "notify": ""}
+
+
+class StoreError(ValueError):
+    """사람이 고칠 수 있는 잘못. 화면에 그대로 보인다."""
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+class Store:
+    def __init__(self, path: Path | str | None = None):
+        self.path = Path(path) if path else default_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._db() as db:
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def _db(self):
+        db = sqlite3.connect(self.path)
+        db.row_factory = sqlite3.Row
+        try:
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    def _rows(self, sql: str, *args) -> list[dict]:
+        with self._db() as db:
+            return [dict(row) for row in db.execute(sql, args)]
+
+    def is_empty(self) -> bool:
+        return not self._rows("SELECT 1 FROM providers LIMIT 1") and \
+            not self._rows("SELECT 1 FROM routines LIMIT 1")
+
+    # ───────────────────────────────────────────── AI 계정
+    def add_provider(self, name: str, *, connect: str = "api", plan: str = "paid",
+                     vendor: str = "", model: str = "", env_key: str = "",
+                     tasks: str | list[str] = "", instructions: str = "",
+                     daily_limit: int = 0, monthly_won: int = 0, fallback: str = "",
+                     example: bool = False) -> int:
+        name = (name or "").strip()
+        if not name:
+            raise StoreError("AI 이름을 적어 주세요")
+        if connect not in CONNECT:
+            raise StoreError("연결 방식은 «API 키» 나 «PC 에서 실행» 중에서 고릅니다")
+        if any(p["name"] == name for p in self.providers()):
+            raise StoreError(f"«{name}» 은 이미 등록돼 있습니다. 다른 이름을 붙여 주세요")
+        if _looks_like_secret(env_key):
+            raise StoreError("키 값이 아니라 **키가 들어 있는 환경변수 이름**을 적어 주세요 (예: GEMINI_API_KEY)")
+        words = tasks if isinstance(tasks, list) else split_tasks(tasks)
+        with self._db() as db:
+            cur = db.execute(
+                "INSERT INTO providers(name,vendor,connect,plan,model,env_key,tasks,instructions,"
+                "daily_limit,monthly_won,fallback,example,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (name, vendor, connect, plan if plan in ("free", "paid") else "paid", model,
+                 env_key.strip(), ", ".join(words), instructions.strip(),
+                 max(0, int(daily_limit or 0)), max(0, int(monthly_won or 0)), fallback.strip(),
+                 int(example), _now()))
+            return cur.lastrowid
+
+    def providers(self, only_enabled: bool = False) -> list[dict]:
+        rows = self._rows("SELECT * FROM providers ORDER BY id")
+        for row in rows:
+            row["task_list"] = split_tasks(row["tasks"])
+        return [r for r in rows if r["enabled"]] if only_enabled else rows
+
+    def toggle_provider(self, provider_id: int) -> bool:
+        return self._toggle("providers", provider_id)
+
+    def assignments(self) -> dict[str, list[str]]:
+        """업무별 담당표 — 업무 낱말 → 맡은 AI 이름들(등록 순서 = 1순위부터)."""
+        table: dict[str, list[str]] = {}
+        for row in self.providers(only_enabled=True):
+            for task in row["task_list"]:
+                table.setdefault(task, []).append(row["name"])
+        return table
+
+    def pick(self, task: str) -> str:
+        """이 업무를 맡을 AI 이름. 없으면 빈 문자열 — 화면이 «담당 없음» 으로 알린다."""
+        return (self.assignments().get(task) or [""])[0]
+
+    # ───────────────────────────────────────────── 루틴
+    def add_routine(self, name: str, *, cadence: str = "daily", at: str = "",
+                    steps: list[dict] | None = None, deliver: str = "",
+                    needs_approval: bool = True, example: bool = False) -> int:
+        name = (name or "").strip()
+        if not name:
+            raise StoreError("루틴 이름을 적어 주세요")
+        if cadence not in CADENCE:
+            raise StoreError("언제 돌릴지는 매일·매주·매시간·손으로 중에서 고릅니다")
+        steps = [s for s in (steps or []) if (s.get("task") or "").strip()]
+        if not steps:
+            raise StoreError("무엇을 할지 한 단계 이상 적어 주세요")
+        # 글·그림·영상이 든 루틴은 사람 확인을 끌 수 없다.
+        if any(s["task"] in ALWAYS_REVIEW for s in steps):
+            needs_approval = True
+        with self._db() as db:
+            cur = db.execute(
+                "INSERT INTO routines(name,cadence,at,steps,deliver,needs_approval,example,created)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (name, cadence, at.strip(), json.dumps(steps, ensure_ascii=False), deliver.strip(),
+                 int(needs_approval), int(example), _now()))
+            return cur.lastrowid
+
+    def routines(self) -> list[dict]:
+        rows = self._rows("SELECT * FROM routines ORDER BY id")
+        for row in rows:
+            row["step_list"] = json.loads(row["steps"] or "[]")
+        return rows
+
+    def toggle_routine(self, routine_id: int) -> bool:
+        return self._toggle("routines", routine_id)
+
+    def _toggle(self, table: str, row_id: int) -> bool:
+        with self._db() as db:
+            row = db.execute(f"SELECT enabled FROM {table} WHERE id=?", (row_id,)).fetchone()
+            if row is None:
+                raise StoreError("그 번호가 없습니다")
+            db.execute(f"UPDATE {table} SET enabled=? WHERE id=?", (0 if row["enabled"] else 1, row_id))
+            return not row["enabled"]
+
+    # ───────────────────────────────────────────── 실행 기록
+    def add_run(self, title: str, *, routine_id: int | None = None, source: str = "화면",
+                provider: str = "", status: str = "waiting", seconds: float = 0,
+                cost_won: int = 0, note: str = "", started: str = "", example: bool = False) -> int:
+        if not (title or "").strip():
+            raise StoreError("시킬 일을 적어 주세요")
+        with self._db() as db:
+            cur = db.execute(
+                "INSERT INTO runs(routine_id,title,source,started,seconds,provider,cost_won,status,note,example)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (routine_id, title.strip(), source, started or _now(), seconds, provider,
+                 cost_won, status, note, int(example)))
+            return cur.lastrowid
+
+    def runs(self, limit: int = 50) -> list[dict]:
+        return self._rows("SELECT * FROM runs ORDER BY id DESC LIMIT ?", limit)
+
+    def spent_won(self) -> int:
+        return self._rows("SELECT COALESCE(SUM(cost_won),0) AS s FROM runs")[0]["s"]
+
+    # ───────────────────────────────────────────── 승인함 → 발행 대기
+    def add_approval(self, title: str, body: str = "", *, routine_id: int | None = None,
+                     provider: str = "", example: bool = False) -> int:
+        """항상 «승인 기다림» 으로 들어간다. 상태를 정해서 넣는 길이 없다."""
+        if not (title or "").strip():
+            raise StoreError("제목이 없습니다")
+        with self._db() as db:
+            cur = db.execute(
+                "INSERT INTO approvals(routine_id,title,body,provider,example,created) VALUES(?,?,?,?,?,?)",
+                (routine_id, title.strip(), body, provider, int(example), _now()))
+            return cur.lastrowid
+
+    def approvals(self, status: str | None = None) -> list[dict]:
+        if status:
+            return self._rows("SELECT * FROM approvals WHERE status=? ORDER BY id", status)
+        return self._rows("SELECT * FROM approvals ORDER BY id")
+
+    def decide(self, approval_id: int, *, approve: bool, by: str, note: str = "") -> str:
+        by = (by or "").strip()
+        if not by:
+            raise StoreError("확인한 사람 이름을 적어 주세요. 이름 없는 승인은 받지 않습니다")
+        with self._db() as db:
+            row = db.execute("SELECT status FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            if row is None:
+                raise StoreError("그 번호가 없습니다")
+            if row["status"] != "draft":
+                raise StoreError("이미 처리한 것입니다")
+            status = "approved" if approve else "rejected"
+            db.execute("UPDATE approvals SET status=?, approved_by=?, note=?, decided=? WHERE id=?",
+                       (status, by, note.strip(), _now(), approval_id))
+            return status
+
+    def publish_queue(self) -> list[dict]:
+        """발행 대기 — 사람이 승인한 것만. Aside·확장 프로그램이 읽어 갈 목록(7단계)."""
+        return self.approvals("approved")
+
+    def mark_published(self, approval_id: int) -> None:
+        with self._db() as db:
+            done = db.execute("UPDATE approvals SET status='published', decided=? "
+                              "WHERE id=? AND status='approved'", (_now(), approval_id)).rowcount
+        if not done:
+            raise StoreError("발행 대기에 있는 것만 «발행함» 으로 바꿀 수 있습니다")
+
+    # ───────────────────────────────────────────── 설정·예시
+    def settings(self) -> dict[str, str]:
+        saved = {r["key"]: r["value"] for r in self._rows("SELECT * FROM settings")}
+        return {**DEFAULT_SETTINGS, **saved}
+
+    def set_setting(self, key: str, value: str) -> None:
+        if key not in DEFAULT_SETTINGS:
+            raise StoreError("모르는 설정입니다")
+        with self._db() as db:
+            db.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+
+    def example_count(self) -> int:
+        return sum(self._rows(f"SELECT COUNT(*) AS n FROM {t} WHERE example=1")[0]["n"]
+                   for t in ("providers", "routines", "runs", "approvals"))
+
+    def clear_examples(self) -> int:
+        count = self.example_count()
+        with self._db() as db:
+            for table in ("providers", "routines", "runs", "approvals"):
+                db.execute(f"DELETE FROM {table} WHERE example=1")
+            db.execute("INSERT INTO settings(key,value) VALUES('seeded','1') "
+                       "ON CONFLICT(key) DO UPDATE SET value='1'")
+        return count
+
+    def was_seeded(self) -> bool:
+        return bool(self._rows("SELECT 1 FROM settings WHERE key='seeded'"))
+
+    def counts(self) -> dict:
+        routines = self.routines()
+        return {
+            "providers": len(self.providers()),
+            "routines": len(routines),
+            "routines_on": sum(1 for r in routines if r["enabled"]),
+            "waiting": len(self.approvals("draft")),
+            "queue": len(self.publish_queue()),
+            "failed": sum(1 for r in self.runs(200) if r["status"] == "failed"),
+            "spent": self.spent_won(),
+            "budget": int(self.settings()["monthly_budget_won"] or 0),
+        }
+
+
+def _looks_like_secret(text: str) -> bool:
+    """환경변수 이름 칸에 키 값을 붙여 넣은 것 같으면 막는다."""
+    text = (text or "").strip()
+    if not text:
+        return False
+    if text.startswith(("sk-", "AIza", "xai-", "gsk_")) or len(text) > 40:
+        return True
+    return not all(ch.isalnum() or ch == "_" for ch in text)

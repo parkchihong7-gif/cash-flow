@@ -1,0 +1,558 @@
+"""17번 전용 웹 화면 — **누가(어느 AI) · 언제 · 사람이 봤는가** 가 늘 보이게.
+
+이 프로그램이 틀리기 쉬운 곳은 계산이 아니라 **맡긴 일이 조용히 안 도는 것**과
+**사람이 안 본 글·그림이 밖으로 나가는 것**이다. 그래서 화면은
+
+* 업무마다 **담당 AI 가 비어 있으면** 먼저 알린다
+* 글·그림·영상이 든 루틴은 **승인함을 거치게** 한다 (끌 수 없다)
+* **발행 대기에는 승인된 것만** 보인다. 올리는 일은 이 프로그램이 하지 않는다
+
+1단계에서는 저장까지만 된다. 실제로 AI 를 부르고 제때 돌리는 것은 2·3단계다.
+화면 곳곳의 «아직» 표시는 `routine_hub/stages.py` 의 단계표를 따라 사라진다.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from core.console import Console, FileLoc, ManualTask, Stat, Tab, Todo, Trouble  # noqa: E402
+from core.webui import Field, Note, Panel, Table, WebUI                          # noqa: E402
+
+from routine_hub.seed import seed                                                # noqa: E402
+from routine_hub.stages import DONE, NOW, STAGES, summary                        # noqa: E402
+from routine_hub.store import (                                                  # noqa: E402
+    APPROVAL_STATUS, CADENCE, RUN_STATUS, Store, StoreError,
+)
+from routine_hub.tasks import (                                                  # noqa: E402
+    ALWAYS_REVIEW, CONNECT, CONNECT_LABEL, PLAN_LABEL, TASK_NAMES, TASKS,
+)
+
+NOT_YET = "**아직 실제로 돌지는 않습니다.** 지금은 저장까지 됩니다"
+AUTO = "알아서 (담당표대로)"
+
+
+def _store() -> Store:
+    store = Store()
+    seed(store)
+    return store
+
+
+def _won(value: int) -> str:
+    return f"{int(value):,}원"
+
+
+def _pick_id(text: str) -> int:
+    """«3 — 제목» 꼴의 고른 값에서 번호를 꺼낸다."""
+    head = str(text or "").split("—")[0].strip()
+    if not head.isdigit():
+        raise StoreError("목록에서 하나를 골라 주세요")
+    return int(head)
+
+
+def _example_note(store: Store) -> list[Note]:
+    count = store.example_count()
+    if not count:
+        return []
+    return [Note(f"예시 값 {count}줄이 들어 있습니다",
+                 "어떻게 쓰는지 보여 드리려고 넣어 둔 것입니다. 실제 기록이 아닙니다. "
+                 "**설정·예산** 탭에서 한 번에 지울 수 있습니다.", tone="warn")]
+
+
+# ════════════════════════════════════════════════ 패널
+def _command_panel(store: Store) -> Panel:
+    names = [p["name"] for p in store.providers(only_enabled=True)]
+    return Panel(
+        key="command", title="한 줄로 시키기",
+        intro="할 일을 적고 맡을 AI 를 고릅니다. «알아서» 를 고르면 업무별 담당표대로 갑니다.",
+        notes=[Note("2·5단계에서 실제로 실행됩니다", NOT_YET + ". 보낸 명령은 **실행 기록**에 "
+                    "«기다림» 으로 남습니다.", tone="warn")],
+        fields=[
+            Field("text", "시킬 일", "textarea", rows=3, required=True,
+                  placeholder="이 주소 3개를 읽고 차이를 표로 정리해 줘"),
+            Field("task", "업무 종류", "select", default=TASK_NAMES[1], options=TASK_NAMES),
+            Field("provider", "맡을 AI", "select", default=AUTO, options=[AUTO] + names),
+        ],
+        action="do:command", action_label="보내기")
+
+
+def _steps_text(routine: dict, table: dict[str, list[str]]) -> str:
+    parts = []
+    for step in routine["step_list"]:
+        who = step.get("provider") or (table.get(step["task"]) or ["담당 없음"])[0]
+        parts.append(f"{step['task']}({who})")
+    return " → ".join(parts)
+
+
+def _routines_panel(store: Store) -> Panel:
+    table = store.assignments()
+    rows, tones = [], []
+    for r in store.routines():
+        when = f"{CADENCE.get(r['cadence'], r['cadence'])} {r['at']}".strip()
+        steps = _steps_text(r, table)
+        rows.append([str(r["id"]), r["name"] + (" (예시)" if r["example"] else ""), when, steps,
+                     "사람 확인" if r["needs_approval"] else "바로 전달",
+                     "켜짐" if r["enabled"] else "꺼짐"])
+        tones.append("bad" if "담당 없음" in steps else ("" if r["enabled"] else "warn"))
+    return Panel(
+        key="routines", title=f"루틴 {len(rows)}개 — 개수 제한 없음",
+        notes=[Note("3단계에서 제때 돌기 시작합니다", NOT_YET + ".", tone="warn")]
+        + ([Note("담당 AI 가 없는 단계가 있습니다",
+                 "빨간 줄을 보세요. **AI 연결·담당표** 탭에서 그 업무를 맡을 AI 를 정해야 돕니다.",
+                 tone="bad")] if "bad" in tones else []),
+        table=Table(headers=["번호", "이름", "언제", "단계(담당)", "결과 처리", "상태"],
+                    rows=rows, tones=tones,
+                    note="단계는 왼쪽부터 차례로 돕니다. 괄호 안이 그 단계를 맡는 AI 입니다."))
+
+
+def _routine_add_panel() -> Panel:
+    task_field = lambda n, default="": Field(  # noqa: E731
+        f"task{n}", f"{n}단계 업무", "select", default=default or "— 없음 —",
+        options=["— 없음 —"] + TASK_NAMES)
+    return Panel(
+        key="routine_add", title="+ 새 루틴",
+        intro="① 이름 ② 언제 ③ 무엇을(단계마다) ④ 결과를 어디로. 넣은 만큼 표에 늘어납니다.",
+        fields=[
+            Field("name", "① 이름", "text", required=True, placeholder="아침 소식 정리"),
+            Field("cadence", "② 얼마나 자주", "select", default="매일", options=list(CADENCE.values())),
+            Field("at", "② 시각", "text", placeholder="08:00, 13:00  (여러 번이면 쉼표)",
+                  help="매주면 «월 09:00» 처럼 요일을 앞에 적습니다."),
+            task_field(1, TASK_NAMES[1]),
+            Field("prompt1", "1단계 지시", "textarea", rows=2, placeholder="오늘 주제의 최근 소식 3가지"),
+            task_field(2),
+            Field("prompt2", "2단계 지시", "textarea", rows=2),
+            task_field(3),
+            Field("prompt3", "3단계 지시", "textarea", rows=2),
+            Field("deliver", "④ 결과를 어디로", "select", default="승인함",
+                  options=["승인함", "승인함 → 발행 대기", "텔레그램", "메일", "구글시트", "노션"]),
+            Field("needs_approval", "사람이 보고 승인해야 넘어가기", "boolean", default=True,
+                  help=f"{'·'.join(sorted(ALWAYS_REVIEW))} 단계가 있으면 꺼도 켜집니다."),
+        ],
+        action="do:routine_add", action_label="루틴 넣기")
+
+
+def _routine_toggle_panel(store: Store) -> Panel:
+    options = [f"{r['id']} — {r['name']} ({'켜짐' if r['enabled'] else '꺼짐'})" for r in store.routines()]
+    return Panel(
+        key="routine_toggle", title="켜고 끄기",
+        fields=[Field("routine", "어느 루틴", "select", options=options or ["— 루틴이 없습니다 —"])],
+        action="do:routine_toggle", action_label="켬 ↔ 끔")
+
+
+def _approvals_panel(store: Store) -> Panel:
+    waiting = store.approvals("draft")
+    rows = [[str(a["id"]), a["title"], a["provider"] or "—", a["created"] or ""] for a in waiting]
+    return Panel(
+        key="approvals", title=f"승인 기다리는 것 {len(waiting)}건",
+        notes=[Note("사람이 본 것만 다음으로 갑니다",
+                    "AI 가 만든 글·그림·영상은 **이름을 적고 승인해야** 발행 대기나 전달로 넘어갑니다. "
+                    "이 단계는 기능이 아니라 안전장치라 끌 수 없습니다.", tone="warn")],
+        table=Table(headers=["번호", "제목", "만든 AI", "만든 때"], rows=rows,
+                    note="본문 보기와 [고쳐서 다시] 는 4단계에서 붙습니다."),
+        fields=[
+            Field("item", "무엇을", "select",
+                  options=[f"{a['id']} — {a['title']}" for a in waiting]
+                  or ["— 승인 기다리는 것이 없습니다 —"]),
+            Field("decision", "어떻게", "select", default="승인", options=["승인", "버림"]),
+            Field("by", "확인한 사람", "text", required=True, placeholder="홍길동"),
+            Field("note", "메모", "text", placeholder="제목 고침"),
+        ],
+        action="do:decide", action_label="처리")
+
+
+def _queue_panel(store: Store) -> Panel:
+    queue = store.publish_queue()
+    rows = [[str(a["id"]), a["title"], a["approved_by"], a["decided"] or ""] for a in queue]
+    return Panel(
+        key="queue", title=f"발행 대기 {len(queue)}건",
+        notes=[
+            Note("이 프로그램은 글을 올리지 않습니다",
+                 "여기에는 **승인된 것만** 쌓입니다. 올리는 일은 사장님이 직접 하시거나, "
+                 "사장님 PC 의 Aside 루틴·확장 프로그램이 이 목록을 읽어 가서 합니다(7단계에서 연결). "
+                 "로그인 화면을 대신 누르는 기능은 넣지 않습니다.", tone=""),
+            Note("하루에 많이 올리면 계정이 위험합니다",
+                 "네이버는 자동으로 여러 편을 올리다 계정 보호조치를 받은 일이 있습니다. "
+                 "올리는 편수와 간격은 사장님이 정하세요.", tone="warn"),
+        ],
+        table=Table(headers=["번호", "제목", "승인한 사람", "승인한 때"], rows=rows),
+        fields=[Field("item", "올린 것", "select",
+                      options=[f"{a['id']} — {a['title']}" for a in queue]
+                      or ["— 발행 대기가 없습니다 —"])],
+        action="do:published", action_label="«발행함» 으로 표시")
+
+
+def _runs_panel(store: Store) -> Panel:
+    rows, tones = [], []
+    for r in store.runs():
+        rows.append([r["started"] or "", r["title"], r["source"], r["provider"] or "—",
+                     f"{r['seconds']:.0f}초" if r["seconds"] else "—", _won(r["cost_won"]),
+                     RUN_STATUS.get(r["status"], r["status"]) + (f" — {r['note']}" if r["note"] else "")])
+        tones.append({"ok": "ok", "failed": "bad"}.get(r["status"], "warn"))
+    counts = store.counts()
+    return Panel(
+        key="runs", title="실행 기록",
+        notes=[Note(f"이번 달 쓴 돈 {_won(counts['spent'])} / 한도 {_won(counts['budget'])}",
+                    "한도에 닿으면 돈이 드는 루틴을 멈춥니다(4단계). 무료 등급 AI 는 계속 돕니다.")],
+        table=Table(headers=["언제", "무엇을", "어디서 시킴", "담당 AI", "걸린 시간", "쓴 돈", "결과"],
+                    rows=rows, tones=tones, numeric=[4, 5],
+                    note="«어디서 시킴» 은 화면·예약·Claude Duet·Aside·텔레그램 중 하나입니다."))
+
+
+def _providers_panel(store: Store) -> Panel:
+    rows, tones = [], []
+    for p in store.providers():
+        state = "꺼짐" if not p["enabled"] else ("PC 에서 실행" if p["connect"] == "pc" else "연결 확인 전")
+        limit = " · ".join(x for x in (
+            f"하루 {p['daily_limit']}번" if p["daily_limit"] else "",
+            f"월 {_won(p['monthly_won'])}" if p["monthly_won"] else "") if x) or "한도 없음"
+        rows.append([str(p["id"]), p["name"] + (" (예시)" if p["example"] else ""),
+                     f"{PLAN_LABEL[p['plan']]} · {CONNECT_LABEL[p['connect']]}",
+                     p["tasks"] or "—", p["instructions"] or "—", limit,
+                     p["fallback"] or "—", state])
+        tones.append("" if p["enabled"] else "warn")
+    return Panel(
+        key="providers", title=f"등록된 AI {len(rows)}개 — 개수 제한 없음",
+        notes=[Note("2단계에서 [연결 확인] 이 붙습니다",
+                    "지금은 등록과 업무 지시서 저장까지 됩니다. 키는 이 화면에 넣지 않고 "
+                    "서버 비밀 저장소에 둡니다.", tone="warn")],
+        table=Table(headers=["번호", "이름", "계정", "맡는 일", "세부 지시", "한도", "막히면", "상태"],
+                    rows=rows, tones=tones))
+
+
+def _provider_add_panel() -> Panel:
+    return Panel(
+        key="provider_add", title="+ AI 추가",
+        intro="쓰고 계신 계정을 유료·무료 가리지 않고 넣습니다. 한 줄이 «AI 하나 + 업무 지시서» 입니다.",
+        notes=[Note("계정 종류에 따라 붙는 방식이 다릅니다",
+                    "**API 키가 있는 계정**(무료 등급 포함)은 서버가 직접 부릅니다. "
+                    "**구독만 있는 계정**(예: ChatGPT 앱 구독)은 서버에서 부를 수 없어 "
+                    "«PC 에서 실행» 으로 등록합니다. Aside 나 확장 프로그램이 대신 합니다.")],
+        fields=[
+            Field("name", "이름", "text", required=True, placeholder="Gemini (조사용)"),
+            Field("vendor", "회사", "text", placeholder="Google"),
+            Field("connect", "연결 방식", "select", default=CONNECT["api"], options=list(CONNECT.values())),
+            Field("plan", "요금", "select", default="유료", options=["유료", "무료"]),
+            Field("model", "쓸 모델", "text", placeholder="비우면 그 회사의 기본 모델"),
+            Field("env_key", "키가 든 환경변수 이름", "text", placeholder="GEMINI_API_KEY",
+                  help="**키 값을 여기 적지 마세요.** 이름만 적습니다. «PC 에서 실행» 이면 비웁니다."),
+            Field("tasks", "맡는 일 (쉼표로 여러 개)", "textarea", rows=2,
+                  placeholder="단순 정보 확인, 웹사이트 조사",
+                  help="기본 낱말: " + " · ".join(TASK_NAMES) + ". 새 낱말을 적어도 됩니다."),
+            Field("instructions", "세부 지시", "textarea", rows=3,
+                  placeholder="표로 답하기. 출처 주소를 꼭 달기."),
+            Field("daily_limit", "하루 몇 번까지 (0 = 제한 없음)", "number", default=0),
+            Field("monthly_won", "월 얼마까지 (원, 0 = 제한 없음)", "number", default=0),
+            Field("fallback", "막히면 넘길 AI 이름", "text", placeholder="Claude"),
+        ],
+        action="do:provider_add", action_label="AI 넣기")
+
+
+def _provider_toggle_panel(store: Store) -> Panel:
+    options = [f"{p['id']} — {p['name']} ({'켜짐' if p['enabled'] else '꺼짐'})" for p in store.providers()]
+    return Panel(
+        key="provider_toggle", title="켜고 끄기",
+        intro="끄면 담당표에서 빠지고, 그 일은 다음 순위 AI 로 넘어갑니다.",
+        fields=[Field("provider", "어느 AI", "select", options=options or ["— AI 가 없습니다 —"])],
+        action="do:provider_toggle", action_label="켬 ↔ 끔")
+
+
+def _assign_panel(store: Store) -> Panel:
+    table = store.assignments()
+    backup = {p["name"]: p["fallback"] for p in store.providers()}
+    rows, tones = [], []
+    for name, what in TASKS:
+        who = table.get(name, [])
+        rows.append([name, what, who[0] if who else "담당 없음",
+                     " → ".join(who[1:]) or (backup.get(who[0], "") if who else "") or "—"])
+        tones.append("" if who else "bad")
+    for name in table:                      # 사장님이 새로 적은 업무 낱말
+        if name not in TASK_NAMES:
+            who = table[name]
+            rows.append([name, "직접 추가한 업무", who[0], " → ".join(who[1:]) or "—"])
+            tones.append("")
+    return Panel(
+        key="assign", title="업무별 담당표",
+        intro="AI 의 «맡는 일» 에서 자동으로 만들어집니다. 같은 일을 여럿이 맡으면 **먼저 등록한 AI 가 1순위**입니다.",
+        table=Table(headers=["업무", "무엇", "1순위", "막히면"], rows=rows, tones=tones))
+
+
+def _links_panels() -> list[Panel]:
+    return [
+        Panel(key="link_claude", title="Claude · Claude Duet", tone="",
+              notes=[
+                  Note("6단계에서 연결됩니다",
+                       "대시보드가 «Claude 연결 문» 을 엽니다. 그 주소를 Claude 설정의 «연결된 앱» 에 "
+                       "한 번 넣으면 Claude 대화창과 Duet 이 함께 붙어, **말로** 루틴을 보고·만들고·돌립니다.",
+                       tone="warn"),
+                  Note("Duet 은 선택입니다 — 말로 시키는 창구로만",
+                       "루틴을 실제로 돌리는 일과 제때 깨우는 일은 이 서버가 합니다. Duet 에게는 "
+                       "«루틴 3개 만들어 줘», «이번 주 실패한 것 정리해 줘» 같은 가끔 하는 일만 맡기세요. "
+                       "프로모션이 끝나면 Duet 사용분이 요금제 주간 한도에서 빠집니다. "
+                       "연결하지 않아도 모든 기능이 화면과 텔레그램으로 됩니다."),
+              ]),
+        Panel(key="link_aside", title="Aside · 확장 프로그램 (사장님 PC)",
+              notes=[
+                  Note("7단계에서 연결됩니다",
+                       "① Aside → 대시보드: Aside 가 명령 주소를 불러 일을 시킵니다. "
+                       "② 대시보드 → PC: 로그인이 필요한 일은 «PC 에서 할 일» 목록에 올리고, "
+                       "Aside 루틴이나 크롬 확장 프로그램이 읽어 가서 합니다.", tone="warn"),
+                  Note("PC 가 켜져 있어야 하는 것은 이쪽뿐입니다",
+                       "서버가 맡은 루틴은 PC 를 꺼도 돕니다. «PC 에서 실행» 으로 등록한 AI 와 "
+                       "발행만 PC 가 필요합니다."),
+              ]),
+        Panel(key="link_channels", title="텔레그램 · 주소 호출 · 메일",
+              notes=[Note("7단계에서 연결됩니다",
+                          "결과 알림을 받고, 휴대폰에서 한 줄로 명령을 보냅니다. "
+                          "대시보드가 먼저 알려 드리므로 Duet 이 확인하러 올 필요가 없습니다.", tone="warn")]),
+    ]
+
+
+def _settings_panels(store: Store) -> list[Panel]:
+    s = store.settings()
+    panels = [Panel(
+        key="settings", title="예산과 표시",
+        fields=[
+            Field("monthly_budget_won", "월 예산 한도 (원)", "number", default=int(s["monthly_budget_won"] or 0),
+                  help="등록한 AI 를 API 키로 부르는 값의 합입니다. 닿으면 돈이 드는 루틴을 멈춥니다(4단계)."),
+            Field("ai_label", "모든 결과에 «AI 생성» 표시", "boolean", default=s["ai_label"] != "0",
+                  help="인공지능기본법(2026.1.22 시행) 표시 의무 때문에 기본으로 켜 둡니다."),
+            Field("notify", "알림 받을 곳", "text", default=s["notify"], placeholder="텔레그램 (7단계에서 연결)"),
+        ],
+        action="do:settings", action_label="저장")]
+    count = store.example_count()
+    if count:
+        panels.append(Panel(
+            key="examples", title=f"예시 값 지우기 ({count}줄)",
+            intro="처음에 넣어 둔 예시 AI·루틴·기록·승인함을 한 번에 지웁니다. 직접 넣으신 것은 남습니다.",
+            action="do:clear_examples", action_label="예시 지우기", tone="warn"))
+    return panels
+
+
+def _stages_panel() -> Panel:
+    info = summary()
+    rows, tones = [], []
+    for st in STAGES:
+        rows.append([str(st.number), st.title, f"{st.hours:g}시간" if st.hours else "—", st.check, st.state])
+        tones.append("ok" if st.state == DONE else ("warn" if st.state == NOW else ""))
+    nxt = info["next"]
+    return Panel(
+        key="stages", title=f"제작 현황 — {info['done']} / {info['total']} 단계 완료",
+        notes=[Note(f"다음: {nxt.number}단계 {nxt.title}" if nxt else "모든 단계가 끝났습니다",
+                    f"남은 예상 작업 약 {info['hours_left']:g}시간. 단계가 끝날 때마다 이 표가 바뀝니다."
+                    if nxt else "", tone="" if nxt else "ok")],
+        table=Table(headers=["단계", "만드는 것", "예상", "눈으로 확인할 것", "상태"], rows=rows, tones=tones))
+
+
+# ════════════════════════════════════════════════ 콘솔
+def console(program, ctx) -> Console:
+    store = _store()
+    counts = store.counts()
+    missing = [name for name, _ in TASKS if not store.pick(name)]
+    examples = _example_note(store)
+
+    def with_examples(panel: Panel) -> Panel:
+        panel.notes = examples + list(panel.notes)
+        return panel
+
+    tabs = [
+        Tab(key="command", label="명령", icon="💬", group="일하는 자리",
+            intro="한 줄로 바로 시킵니다. 되풀이할 일이면 **루틴**으로 넣으세요.",
+            panels=[_command_panel(store)], admin_only=True),
+        Tab(key="routines", label="루틴", icon="⏰", group="일하는 자리",
+            intro="정한 때에 되풀이하는 일입니다. **몇 개든 넣을 수 있습니다.**",
+            panels=[with_examples(_routines_panel(store)), _routine_add_panel(),
+                    _routine_toggle_panel(store)], admin_only=True),
+        Tab(key="approvals", label="승인함", icon="✅", group="일하는 자리",
+            intro="AI 가 만든 것을 **사람이 보고** 넘기는 자리입니다.",
+            panels=[with_examples(_approvals_panel(store))]),
+        Tab(key="queue", label="발행 대기", icon="📤", group="일하는 자리",
+            intro="승인된 것만 모입니다. **올리는 것은 사람(또는 사장님 PC)의 일**입니다.",
+            panels=[_queue_panel(store)]),
+        Tab(key="runs", label="실행 기록", icon="📜", group="일하는 자리",
+            intro="언제·어느 AI 가·얼마를 써서·어떻게 끝났는지.",
+            panels=[with_examples(_runs_panel(store))]),
+        Tab(key="providers", label="AI 연결·담당표", icon="🤖", group="연결",
+            intro="AI 를 **몇 개든** 등록하고, AI 마다 맡는 일과 세부 지시를 적습니다.",
+            panels=[with_examples(_providers_panel(store)), _assign_panel(store),
+                    _provider_add_panel(), _provider_toggle_panel(store)], admin_only=True),
+        Tab(key="links", label="Claude·Duet·Aside", icon="🔌", group="연결",
+            intro="명령이 들어오는 문과, PC 로 일을 넘기는 길입니다.",
+            panels=_links_panels(), admin_only=True),
+        Tab(key="settings", label="설정·예산", icon="💰", group="관리",
+            panels=_settings_panels(store), admin_only=True),
+        Tab(key="stages", label="제작 현황", icon="🧱", group="관리",
+            intro="이 프로그램을 어디까지 만들었는지.",
+            panels=[_stages_panel()], admin_only=True),
+    ]
+
+    budget = counts["budget"]
+    over = budget and counts["spent"] >= budget
+    return Console(
+        program_id=program.id, title=program.name, subtitle=program.tagline, tabs=tabs,
+        stats=[
+            Stat("켜진 루틴", str(counts["routines_on"]), "개", hint=f"전체 {counts['routines']}개 · 제한 없음",
+                 tab="routines"),
+            Stat("승인 기다림", str(counts["waiting"]), "건", tone="warn" if counts["waiting"] else "ok",
+                 hint="사람이 봐야 넘어갑니다" if counts["waiting"] else "밀린 것이 없습니다", tab="approvals"),
+            Stat("발행 대기", str(counts["queue"]), "건", hint="승인된 것만", tab="queue"),
+            Stat("실패", str(counts["failed"]), "건", tone="bad" if counts["failed"] else "ok",
+                 hint="실행 기록에서 까닭을 보세요" if counts["failed"] else "", tab="runs"),
+            Stat("등록된 AI", str(counts["providers"]), "개",
+                 tone="bad" if missing else "ok",
+                 hint=f"담당 없는 업무: {', '.join(missing)}" if missing else "모든 기본 업무에 담당이 있습니다",
+                 tab="providers"),
+            Stat("이번 달 쓴 돈", _won(counts["spent"]), "", tone="bad" if over else "",
+                 hint=f"한도 {_won(budget)}" if budget else "한도를 정하지 않았습니다", tab="settings"),
+        ],
+        todos=[
+            Todo("승인함에 쌓인 것을 **직접 보고** 넘기기", tab="approvals", by_hand=True,
+                 detail="확인한 사람 이름이 남습니다. 이름 없이는 승인되지 않습니다."),
+            Todo("발행 대기에 있는 글을 올리고 «발행함» 으로 표시하기", tab="queue", by_hand=True,
+                 detail="이 프로그램은 올리지 않습니다. 사장님이나 사장님 PC 의 Aside 가 올립니다."),
+            Todo("실패한 실행이 있으면 까닭 보기", tab="runs"),
+            Todo("담당 없는 업무가 있으면 AI 정하기", tab="providers", admin_only=True),
+        ],
+        manual_tasks=[
+            ManualTask(
+                task="블로그·SNS 에 글 올리기",
+                where="발행 대기 탭의 글을 복사해 직접, 또는 사장님 PC 의 Aside 루틴·확장 프로그램으로",
+                why="네이버·티스토리는 쓸 수 있는 공식 글쓰기 API 가 없고, 서버가 로그인 화면을 대신 "
+                    "누르는 방식은 계정 정지 위험이 있어 넣지 않았습니다.",
+                someday="공식 API 가 있는 곳(유튜브, 인스타 비즈니스 계정)은 승인 뒤 발행을 붙일 수 있습니다."),
+            ManualTask(
+                task="AI 가 만든 글·그림·영상을 보고 승인",
+                where="승인함 탭",
+                why="사람이 안 본 것을 대량으로 내보내면 양산형 콘텐츠로 걸립니다. 안전장치라 뺄 수 없습니다."),
+            ManualTask(
+                task="AI 키 발급과 서버에 넣기",
+                where="각 AI 회사의 콘솔 → 서버 비밀 저장소",
+                why="키는 사장님 계정에서만 만들 수 있습니다. 채팅이나 이 화면에 붙여 넣지 않습니다."),
+            ManualTask(
+                task="구독만 있는 계정으로 하는 일",
+                where="사장님 PC 의 Aside·확장 프로그램",
+                why="앱 구독(예: ChatGPT 구독)은 서버에서 부를 수 없습니다.",
+                someday="같은 회사의 API 키를 받으면 서버가 직접 합니다."),
+        ],
+        troubles=[
+            Trouble("루틴이 제때 안 돈다", "1단계에서는 아직 돌지 않습니다. **제작 현황** 탭에서 3단계가 "
+                    "«완료» 인지 보세요."),
+            Trouble("루틴 줄이 빨갛다", "그 단계를 맡을 AI 가 없습니다. **AI 연결·담당표** 에서 "
+                    "«맡는 일» 에 그 업무를 적은 AI 를 넣으세요."),
+            Trouble("승인이 안 된다", "**확인한 사람 이름**을 적어야 합니다."),
+            Trouble("AI 를 넣는데 환경변수 이름에서 막힌다", "키 값을 붙여 넣으신 것입니다. "
+                    "`GEMINI_API_KEY` 같은 **이름만** 적습니다."),
+            Trouble("Duet 을 쓰면 한도가 빨리 준다", "Duet 에는 가끔 하는 일만 맡기고, 되풀이하는 일은 "
+                    "루틴으로 넣으세요. 루틴은 Duet 한도를 쓰지 않습니다."),
+        ],
+        files=[
+            FileLoc("AI·루틴·기록 저장소", "products/routine-hub/data/hub.db",
+                    "git 에 올라가지 않습니다. `ROUTINE_HUB_DB` 로 자리를 바꿀 수 있습니다."),
+            FileLoc("단계표", "products/routine-hub/routine_hub/stages.py",
+                    "단계가 끝나면 여기 한 줄만 고칩니다."),
+            FileLoc("업무 낱말", "products/routine-hub/routine_hub/tasks.py"),
+        ],
+        admin_intro=f"AI **{counts['providers']}개**, 루틴 **{counts['routines']}개**가 등록돼 있습니다. "
+                    f"지금은 1단계(화면 틀)라 저장까지 됩니다.",
+        client_intro="AI 가 준비한 것을 **보고 승인**하는 화면입니다. 이 화면에서 글을 올리지는 않습니다.",
+        custom=True,
+    )
+
+
+def build(program, ctx) -> WebUI:
+    """한 장짜리 화면(옛 방식)에도 같은 패널을 내준다."""
+    con = console(program, ctx)
+    admin = [p for tab in con.tabs for p in tab.panels]
+    client = [p for tab in con.tabs if not tab.admin_only for p in tab.panels]
+    return WebUI(program_id=program.id, title=program.name, admin=admin, client=client,
+                 admin_intro=con.admin_intro, client_intro=con.client_intro, custom=True)
+
+
+# ════════════════════════════════════════════════ 동작
+def _on(value) -> bool:
+    return str(value or "").lower() in ("1", "true", "on", "yes")
+
+
+def _int(form: dict, key: str, label: str) -> int:
+    raw = str(form.get(key) or "0").strip()
+    if not raw.lstrip("-").isdigit():
+        raise StoreError(f"{label} 은 숫자로 적어 주세요")
+    return int(raw)
+
+
+def handle(program, ctx, action: str, form: dict) -> str:
+    store = _store()
+    try:
+        return _handle(store, action, form)
+    except StoreError as exc:
+        return f"error={exc}"
+
+
+def _handle(store: Store, action: str, form: dict) -> str:
+    if action == "command":
+        text = str(form.get("text") or "").strip()
+        task = str(form.get("task") or "")
+        chosen = str(form.get("provider") or AUTO)
+        who = store.pick(task) if chosen == AUTO else chosen
+        if not who:
+            raise StoreError(f"«{task}» 을 맡을 AI 가 없습니다. AI 연결·담당표에서 정해 주세요")
+        store.add_run(text, provider=who, note="실행은 2단계부터")
+        return f"saved=명령을 받았습니다 · 담당 {who} · 실행 기록에 «기다림» 으로 남김"
+
+    if action == "routine_add":
+        cadence = {v: k for k, v in CADENCE.items()}.get(str(form.get("cadence") or ""), "daily")
+        steps = [{"task": str(form.get(f"task{n}") or ""), "prompt": str(form.get(f"prompt{n}") or "").strip()}
+                 for n in (1, 2, 3)]
+        steps = [s for s in steps if s["task"] in TASK_NAMES]
+        store.add_routine(str(form.get("name") or ""), cadence=cadence, at=str(form.get("at") or ""),
+                          steps=steps, deliver=str(form.get("deliver") or ""),
+                          needs_approval=_on(form.get("needs_approval")))
+        return f"saved=루틴을 넣었습니다 · 지금 {len(store.routines())}개"
+
+    if action == "routine_toggle":
+        on = store.toggle_routine(_pick_id(form.get("routine")))
+        return "saved=" + ("켰습니다" if on else "껐습니다")
+
+    if action == "provider_add":
+        connect = {v: k for k, v in CONNECT.items()}.get(str(form.get("connect") or ""), "api")
+        store.add_provider(
+            str(form.get("name") or ""), connect=connect,
+            plan="free" if str(form.get("plan")) == "무료" else "paid",
+            vendor=str(form.get("vendor") or ""), model=str(form.get("model") or ""),
+            env_key=str(form.get("env_key") or ""), tasks=str(form.get("tasks") or ""),
+            instructions=str(form.get("instructions") or ""),
+            daily_limit=_int(form, "daily_limit", "하루 한도"),
+            monthly_won=_int(form, "monthly_won", "월 한도"),
+            fallback=str(form.get("fallback") or ""))
+        return f"saved=AI 를 넣었습니다 · 지금 {len(store.providers())}개"
+
+    if action == "provider_toggle":
+        on = store.toggle_provider(_pick_id(form.get("provider")))
+        return "saved=" + ("켰습니다" if on else "껐습니다 · 담당표에서 빠집니다")
+
+    if action == "decide":
+        approve = str(form.get("decision") or "승인") == "승인"
+        status = store.decide(_pick_id(form.get("item")), approve=approve,
+                              by=str(form.get("by") or ""), note=str(form.get("note") or ""))
+        return "saved=" + APPROVAL_STATUS[status] + " 로 옮겼습니다"
+
+    if action == "published":
+        store.mark_published(_pick_id(form.get("item")))
+        return "saved=«발행함» 으로 표시했습니다"
+
+    if action == "settings":
+        budget = _int(form, "monthly_budget_won", "월 예산 한도")
+        if budget < 0:
+            raise StoreError("월 예산 한도는 0 이상이어야 합니다")
+        store.set_setting("monthly_budget_won", str(budget))
+        store.set_setting("ai_label", "1" if _on(form.get("ai_label")) else "0")
+        store.set_setting("notify", str(form.get("notify") or "").strip())
+        return "saved=1"
+
+    if action == "clear_examples":
+        return f"saved=예시 {store.clear_examples()}줄을 지웠습니다"
+
+    return "error=모르는 동작입니다"
