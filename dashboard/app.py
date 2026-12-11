@@ -90,6 +90,37 @@ OPEN_PATHS = ("/login", "/healthz", "/favicon.ico")
 #: 이중키를 따로 확인한다 — 열린 것은 문이지 화면이 아니다.
 OPEN_PREFIXES = ("/static/", "/c/")
 
+#: 제 문을 따로 다는 프로그램. 폴더의 `routine_hub/mount.py` 처럼 `mount(app)` 과
+#: `OPEN_PREFIXES` 를 가진 모듈 하나를 적는다. 그 길은 접속 코드를 묻지 않는 대신
+#: **그 프로그램이 제 열쇠로 직접 지킨다**(열쇠가 없으면 404).
+#: 17번(AI 루틴 대시보드): Claude 연결 문 `/mcp`, PC 문·깨우기 `/hook/`.
+PRODUCT_DOORS = {"routine-hub": "routine_hub.mount"}
+
+
+def mount_product_doors(app, registry) -> tuple[str, ...]:
+    """프로그램이 선언한 문을 단다. 단 문의 앞머리(접속 코드를 건너뛸 길)를 돌려준다.
+
+    한 프로그램의 문이 깨져도 대시보드는 떠야 하므로 실패는 삼키고 알리기만 한다.
+    """
+    import importlib
+    import sys
+
+    opened: list[str] = []
+    for program_id, module_name in PRODUCT_DOORS.items():
+        program = registry.get(program_id)
+        if program is None:
+            continue
+        folder = str(program.directory)
+        try:
+            if folder not in sys.path:
+                sys.path.insert(0, folder)
+            module = importlib.import_module(module_name)
+            module.mount(app)
+            opened.extend(module.OPEN_PREFIXES)
+        except Exception as exc:
+            print(f"[dashboard] {program_id} 의 문을 달지 못했습니다: {exc}")
+    return tuple(opened)
+
 #: 전역 설정 항목 정의. 대시보드가 이걸로 폼을 그린다.
 GLOBAL_SETTINGS = [
     {
@@ -185,6 +216,7 @@ def create_app(db_path: str | Path = DEFAULT_DB_PATH,
                   lifespan=lifespan)
     app.state.db = Database(db_path)
     app.state.registry = Registry(products_dir) if products_dir else Registry()
+    app.state.product_doors = ()
     app.state.gatekeeper = auth.Gatekeeper()
 
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
@@ -218,7 +250,8 @@ def create_app(db_path: str | Path = DEFAULT_DB_PATH,
 
     # ------------------------------------------------------------ 접속 코드
     def is_open(path: str) -> bool:
-        return path in OPEN_PATHS or path.startswith(OPEN_PREFIXES)
+        return (path in OPEN_PATHS or path.startswith(OPEN_PREFIXES)
+                or path.startswith(app.state.product_doors))
 
     def caller(request: Request) -> str:
         """누가 시도했는지 구분할 값.
@@ -907,6 +940,8 @@ def create_app(db_path: str | Path = DEFAULT_DB_PATH,
     console_for = register_apps(app, page, registry, db, program_or_404)
     # 클라이언트 문. 대시보드 접속 코드 없이 **이중키만으로** 들어온다.
     register_door(app, templates, registry, db, program_or_404, console_for)
+    # 제 문을 따로 다는 프로그램(17번). 접속 코드 대신 그 프로그램의 열쇠로 지킨다.
+    app.state.product_doors = mount_product_doors(app, app.state.registry)
 
     # ------------------------------------------------------------ 오류 처리
     @app.exception_handler(KeyError)

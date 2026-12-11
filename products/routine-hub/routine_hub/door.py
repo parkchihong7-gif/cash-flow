@@ -162,7 +162,9 @@ def call(store: Store, name: str, args: dict | None = None, *, transport=None, f
         names = {p["name"] for p in store.providers()}
         clean = []
         for step in steps:
-            task = str((step or {}).get("task") or "")
+            if not isinstance(step, dict):
+                raise DoorError('단계는 {"task": "요약", "prompt": "…"} 꼴로 주세요')
+            task = str(step.get("task") or "")
             if task not in STEP_NAMES:
                 raise DoorError(f"업무 종류는 다음 중에서 고릅니다: {', '.join(STEP_NAMES)}")
             prompt = str(step.get("prompt") or "").strip()

@@ -13,6 +13,7 @@ PC 쪽이 정해 둔 때마다(예: Aside 루틴 하나) 이 주소를 열어 «
 * `POST pc_failed`    `id`, `reason` — 못 했다고 알림
 * `POST command`      `text`, `task` — 주소 호출로 명령 한 줄
 * `POST run`          `id` — 루틴 하나를 지금 돌림
+* `POST tick`         깨우기 — 클라우드 예약기가 1분마다 부른다. 돌 차례인 루틴을 돌리고 텔레그램을 확인한다
 
 지키는 것
 ---------
@@ -138,6 +139,11 @@ def handle(store: Store, method: str, what: str, data: dict | None = None, *, ba
         elif what == "run":
             message = runner.run_routine(store, _id(data), source=SOURCE, transport=transport,
                                          fetcher=fetcher)["message"]
+        elif what == "tick":
+            from . import notify
+            notify.poll(store, ai_transport=transport, fetcher=fetcher)
+            done = runner.tick(store, transport=transport, fetcher=fetcher)
+            message = " / ".join(d["message"] for d in done) or "지금 돌 차례인 루틴이 없습니다"
         else:
             return 404, "text/plain; charset=utf-8", ""
     except (StoreError, runner.web.WebError) as exc:

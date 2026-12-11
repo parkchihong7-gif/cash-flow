@@ -26,7 +26,7 @@ from core.webui import Field, Note, Panel, Table, WebUI                         
 import os                                                                        # noqa: E402
 import threading                                                                 # noqa: E402
 
-from routine_hub import door, notify, runner, schedule, web                                        # noqa: E402
+from routine_hub import door, keep, notify, runner, schedule, web                                        # noqa: E402
 from routine_hub.engines import KINDS                                            # noqa: E402
 from routine_hub.seed import seed                                                # noqa: E402
 from routine_hub.stages import DONE, NOW, STAGES, summary                        # noqa: E402
@@ -885,6 +885,8 @@ def handle(program, ctx, action: str, form: dict) -> str:
         return _handle(store, action, form)
     except StoreError as exc:
         return f"error={exc}"
+    finally:
+        keep.save(store.path)             # 클라우드: 바뀐 장부를 바로 버킷에 (집 PC 에서는 아무 일도 안 함)
 
 
 def _handle(store: Store, action: str, form: dict) -> str:

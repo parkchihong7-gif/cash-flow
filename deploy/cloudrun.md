@@ -196,3 +196,24 @@ gcloud run services delete cash-flow --region us-central1
 ```
 
 버킷은 남습니다. 지우시려면 `gcloud storage rm -r gs://cashflow-state`.
+
+## 9. 17번 «AI 루틴 대시보드» 를 클라우드에서 쓰기
+
+대시보드를 올린 뒤 Cloud Shell 에서 한 줄입니다.
+
+```bash
+bash deploy/루틴허브.sh
+```
+
+| 하는 일 | 왜 |
+|---|---|
+| 문 열쇠 둘을 기계가 만들어 Secret Manager 에 넣음 | 주소를 아는 사람만 들어오게. 사람이 지으면 짧아집니다 |
+| `ROUTINE_HUB_SYNC=1`, 서버 한 대(`--max-instances 1`), 제한 시간 300초 | 장부가 한 벌이라 두 대가 되면 서로 덮어씁니다 |
+| Cloud Scheduler 가 1분마다 `/hook/<열쇠>/tick` 을 부름 | 서버가 잠들어 있어도 루틴이 제때 돕니다 |
+
+- AI 키: `bash deploy/루틴허브.sh 키 GEMINI_API_KEY` 처럼 하나씩(글자는 화면에 안 보입니다).
+- 문 주소 다시 보기: `bash deploy/루틴허브.sh 주소`
+- 장부는 같은 버킷의 `<칸>/routine-hub/hub.db` 에 보관됩니다. 다른 프로그램의 파일은 건드리지 않습니다.
+- 요금: Cloud Scheduler 는 작업 몇 개까지 무료 구간이 있습니다(개수는 구글 요금표에서 확인). 1분마다 깨우면 서버가 그만큼 깨어 있으므로
+  Cloud Run 무료 구간을 넘는지는 결제 화면에서 확인하세요(값을 짐작해 적지 않습니다).
+- 열쇠가 든 주소는 Cloud Run 요청 기록에 남습니다. 그 기록은 이 프로젝트에 들어올 수 있는 사람만 봅니다.

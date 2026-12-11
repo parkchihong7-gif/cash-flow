@@ -1,0 +1,114 @@
+"""통합 대시보드(클라우드) 위에 17번의 문 둘을 얹는다.
+
+Cloud Run 은 포트가 하나라 `python cli.py serve` 를 따로 띄울 수 없다. 그래서 대시보드가 켜질 때
+이 `mount(app)` 을 불러 같은 주소 아래에 문을 단다.
+
+* `POST /mcp/<열쇠>` · `POST /mcp`(Bearer)   Claude 연결 문 (`ROUTINE_HUB_MCP_TOKEN`)
+* `GET·POST /hook/<열쇠>/<무엇>`             PC 문과 깨우기 (`ROUTINE_HUB_HOOK_TOKEN`)
+
+이 길은 대시보드 접속 코드를 묻지 않는다 — 대신 **여기서 열쇠를 본다.** 열쇠가 없거나 짧거나,
+두 열쇠가 같으면 문은 닫혀 있다(404). 열쇠가 든 주소라 접속 기록·캐시에 남지 않게 한다.
+"""
+
+from __future__ import annotations
+
+import hmac
+import html
+import os
+
+from fastapi import Request                      # 이 모듈은 통합 대시보드만 부른다(그쪽에 fastapi 가 있다)
+from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
+
+from . import door, hook, keep
+from .store import Store, StoreError
+
+OPEN_PREFIXES = ("/mcp", "/hook/")
+MAX_BODY = 1_000_000
+HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex"}
+
+
+def tokens() -> tuple[str, str]:
+    """(Claude 문 열쇠, PC 문 열쇠). 쓸 수 없는 열쇠는 빈 글자 — 그 문은 안 열린다."""
+    mcp = (os.environ.get("ROUTINE_HUB_MCP_TOKEN") or "").strip()
+    pc = (os.environ.get("ROUTINE_HUB_HOOK_TOKEN") or "").strip()
+    mcp = mcp if len(mcp) >= door.MIN_TOKEN else ""
+    pc = pc if len(pc) >= door.MIN_TOKEN else ""
+    if mcp and pc and mcp == pc:
+        return "", ""                     # 같은 열쇠면 둘 다 닫는다
+    return mcp, pc
+
+
+def _same(given: str, token: str) -> bool:
+    return bool(token and given) and hmac.compare_digest(given.encode(), token.encode())
+
+
+def mount(app) -> None:
+    keep.restore()
+    from .seed import seed
+    seed(Store())                         # 받아 온 것이 없을 때(처음)만 예시를 넣는다
+
+    def reply(status: int, body: str = "", kind: str = "application/json; charset=utf-8") -> Response:
+        return Response(content=body, status_code=status, media_type=kind if body else None, headers=HEADERS)
+
+    async def body_of(request: Request) -> bytes | None:
+        if int(request.headers.get("content-length") or 0) > MAX_BODY:
+            return None
+        raw = await request.body()
+        return None if len(raw) > MAX_BODY else raw
+
+    def mcp_answer(raw: bytes) -> Response:
+        answer = door.handle_text(Store(), raw.decode("utf-8", "replace"))
+        keep.save()
+        return reply(200, answer) if answer is not None else reply(202)
+
+    @app.post("/mcp/{key}", include_in_schema=False)
+    async def mcp_by_path(key: str, request: Request):
+        if not _same(key, tokens()[0]):
+            return reply(404)
+        raw = await body_of(request)
+        if raw is None:
+            return reply(413)
+        return await run_in_threadpool(mcp_answer, raw)
+
+    @app.post("/mcp", include_in_schema=False)
+    async def mcp_by_header(request: Request):
+        given = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not _same(given, tokens()[0]):
+            return reply(404)
+        raw = await body_of(request)
+        if raw is None:
+            return reply(413)
+        return await run_in_threadpool(mcp_answer, raw)
+
+    @app.get("/hook/{key}/{what}", include_in_schema=False)
+    def hook_get(key: str, what: str):
+        token = tokens()[1]
+        if not _same(key, token):
+            return reply(404)
+        status, kind, body = hook.handle(Store(), "GET", what, base=f"/hook/{token}")
+        return reply(status, body, kind)
+
+    def hook_do(what: str, raw: bytes, kind: str, token: str) -> Response:
+        try:
+            data = hook.read_body(raw, kind)
+        except StoreError as exc:
+            return reply(400, str(exc), "text/plain; charset=utf-8")
+        status, out_kind, body = hook.handle(Store(), "POST", what, data)
+        keep.save()
+        if status == 200 and "json" not in kind and what != "tick":    # 폼(사람·브라우저 AI)에는 쪽지로 답한다
+            first = html.escape((body.splitlines() or [""])[0])
+            page = (f"<!doctype html><meta charset=utf-8><p>{first}</p>"
+                    f"<p><a href='/hook/{token}/queue'>남은 할 일 보기</a></p>")
+            return reply(200, page, "text/html; charset=utf-8")
+        return reply(status, body, out_kind)
+
+    @app.post("/hook/{key}/{what}", include_in_schema=False)
+    async def hook_post(key: str, what: str, request: Request):
+        token = tokens()[1]
+        if not _same(key, token):
+            return reply(404)
+        raw = await body_of(request)
+        if raw is None:
+            return reply(413)
+        return await run_in_threadpool(hook_do, what, raw, request.headers.get("content-type", ""), token)

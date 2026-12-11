@@ -1394,3 +1394,134 @@ def test_화면에서_PC_할_일과_텔레그램을_다룬다(program, monkeypat
 
 def test_7단계가_끝났다고_적혀_있다():
     assert STAGES[7].state == DONE
+
+
+# ═════════════════════════════════════════════ 8단계: 클라우드에 올리기
+from routine_hub import keep  # noqa: E402
+
+MCP_KEY = "m" * 30          # 시험용 가짜 열쇠 (진짜 값이 아니다)
+PC_KEY = "p" * 30
+
+
+class Bucket:
+    """가짜 버킷. 올린 것을 기억했다가 돌려준다."""
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.uploads = 0
+
+    def bucket(self, name):
+        return self
+
+    def blob(self, key):
+        outer = self
+
+        class Blob:
+            def exists(self):
+                return key in outer.files
+
+            def upload_from_filename(self, path):
+                outer.files[key] = Path(path).read_bytes()
+                outer.uploads += 1
+
+            def download_to_filename(self, path):
+                Path(path).write_bytes(outer.files[key])
+
+        return Blob()
+
+
+@pytest.fixture
+def cloud(tmp_path, monkeypatch):
+    """대시보드 위에 얹은 17번 문. (client, 장부 경로)"""
+    from fastapi.testclient import TestClient
+
+    from dashboard.app import create_app
+
+    path = tmp_path / "cloud.db"
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(path))
+    monkeypatch.setenv("ROUTINE_HUB_MCP_TOKEN", MCP_KEY)
+    monkeypatch.setenv("ROUTINE_HUB_HOOK_TOKEN", PC_KEY)
+    monkeypatch.setenv("DASHBOARD_ACCESS_CODE", "test-code-1")
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
+    return TestClient(create_app(tmp_path / "dash.db"), follow_redirects=False), path
+
+
+def test_버킷을_안_쓰면_장부_보관은_아무_일도_안_한다(store, monkeypatch):
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
+    assert keep.save(store.path) is False and keep.restore(store.path) is False
+
+
+def test_장부는_바뀔_때만_올라가고_잠든_뒤에_되살아난다(tmp_path, monkeypatch):
+    monkeypatch.setenv("GCS_BUCKET", "bucket-for-test")
+    monkeypatch.setenv("GCS_PREFIX", "mine")
+    bucket = Bucket()
+    first = Store(tmp_path / "a" / "hub.db")
+    first.add_routine("아침 정리", at="08:00", steps=[{"task": "요약"}], needs_approval=False)
+    assert keep.save(first.path, client=bucket) is True
+    assert list(bucket.files) == ["mine/routine-hub/hub.db"]       # 제 칸의 한 개만 쓴다
+    assert keep.save(first.path, client=bucket) is False and bucket.uploads == 1   # 안 바뀌면 안 올린다
+    first.add_routine("저녁 정리", at="20:00", steps=[{"task": "요약"}], needs_approval=False)
+    assert keep.save(first.path, client=bucket) is True
+
+    woke = tmp_path / "b" / "hub.db"                               # 잠들었다 깨어난 새 디스크
+    assert keep.restore(woke, client=bucket) is True
+    assert [r["name"] for r in Store(woke).routines()] == ["아침 정리", "저녁 정리"]
+
+
+def test_깨진_판은_받지_않는다(tmp_path, monkeypatch):
+    monkeypatch.setenv("GCS_BUCKET", "bucket-for-test")
+    bucket = Bucket()
+    bucket.files["cash-flow/routine-hub/hub.db"] = b"not a database at all"
+    target = tmp_path / "hub.db"
+    assert keep.restore(target, client=bucket) is False and not target.exists()
+
+
+def test_클라우드에서_문은_접속_코드_없이_열쇠로만_열린다(cloud):
+    client, _ = cloud
+    assert client.get("/apps/routine-hub/admin").status_code in (302, 303, 307)   # 화면은 접속 코드를 묻는다
+    assert client.get(f"/hook/{PC_KEY}/queue").status_code == 200
+    for wrong in ("x" * 30, MCP_KEY):                                             # 틀린 열쇠·다른 문의 열쇠
+        assert client.get(f"/hook/{wrong}/queue").status_code == 404
+    assert client.post(f"/mcp/{PC_KEY}", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 404
+    assert client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 404
+
+
+def test_클라우드의_Claude_문이_도구를_내준다(cloud):
+    client, path = cloud
+    ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    by_path = client.post(f"/mcp/{MCP_KEY}", json=ask)
+    assert by_path.status_code == 200 and by_path.headers["cache-control"] == "no-store"
+    names = [t["name"] for t in by_path.json()["result"]["tools"]]
+    assert "routine_add" in names and not any("approve" in n or "delete" in n for n in names)
+    by_header = client.post("/mcp", json=ask, headers={"Authorization": f"Bearer {MCP_KEY}"})
+    assert by_header.status_code == 200
+    add = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+           "params": {"name": "routine_add", "arguments": {"name": "클라우드 루틴", "cadence": "daily", "at": "07:30",
+                                                         "steps": [{"task": "요약"}]}}}
+    assert client.post(f"/mcp/{MCP_KEY}", json=add).status_code == 200
+    assert "클라우드 루틴" in [r["name"] for r in Store(path).routines()]
+
+
+def test_예약기가_부르는_깨우기(cloud):
+    client, path = cloud
+    done = client.post(f"/hook/{PC_KEY}/tick")
+    assert done.status_code == 200 and "루틴" in done.text
+    assert Store(path).settings().get("last_tick")
+    assert client.get(f"/hook/{PC_KEY}/tick").status_code == 404           # 깨우기는 POST 로만
+
+
+def test_열쇠가_없거나_둘이_같으면_문은_닫혀_있다(cloud, monkeypatch):
+    client, _ = cloud
+    monkeypatch.setenv("ROUTINE_HUB_HOOK_TOKEN", MCP_KEY)                  # 같은 열쇠
+    assert client.get(f"/hook/{MCP_KEY}/queue").status_code == 404
+    assert client.post(f"/mcp/{MCP_KEY}", json={}).status_code == 404
+    monkeypatch.setenv("ROUTINE_HUB_HOOK_TOKEN", "short")
+    assert client.get("/hook/short/queue").status_code == 404
+    monkeypatch.delenv("ROUTINE_HUB_MCP_TOKEN")
+    assert client.post("/mcp/", json={}).status_code in (404, 405, 307)
+
+
+def test_너무_큰_요청은_받지_않는다(cloud):
+    client, _ = cloud
+    assert client.post(f"/hook/{PC_KEY}/command", content=b"x" * 1_000_001,
+                       headers={"Content-Type": "text/plain"}).status_code == 413
