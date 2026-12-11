@@ -17,6 +17,7 @@ PROVIDERS = [
     dict(name="나노바나나", vendor="Google", connect="api", plan="paid", env_key="GEMINI_API_KEY",
          tasks="이미지", instructions="가로 16:9, 글자 없는 그림.", daily_limit=20),
     dict(name="Grok", vendor="xAI", connect="api", plan="paid", env_key="XAI_API_KEY",
+         base_url="https://api.x.ai/v1",
          tasks="동영상", instructions="6초 안, 세로 9:16.", daily_limit=5),
     dict(name="ChatGPT", vendor="OpenAI", connect="pc", plan="paid",
          tasks="번역", instructions="구독 계정이라 PC 의 Aside 가 대신 합니다."),

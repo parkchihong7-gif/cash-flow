@@ -4,7 +4,7 @@
     python cli.py status --demo    예시 값으로 (저장소를 건드리지 않습니다)
     python cli.py stages           제작 단계표
 
-1단계에서는 실행기가 없습니다. 루틴을 돌리는 명령은 3단계에서 붙습니다.
+루틴을 제때 돌리는 명령은 3단계에서 붙습니다.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def _print_status(store: Store, demo: bool = False) -> int:
         print(f"  [{'켜짐' if r['enabled'] else '꺼짐'}] {r['name']} · {CADENCE[r['cadence']]} {r['at']} · {steps}")
     if not store.routines():
         print("  (없음)")
-    print("\n아직 실제로 돌지는 않습니다 — 1단계는 저장까지입니다.")
+    print("\n명령 한 줄은 화면에서 바로 실행됩니다. 루틴 예약 실행은 3단계에서 붙습니다.")
     # 담당 없는 업무가 있으면 «주의»(2). 결과는 나왔고 볼 것이 있다는 뜻이다.
     return 2 if missing else 0
 

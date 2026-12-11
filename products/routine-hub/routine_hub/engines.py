@@ -1,0 +1,210 @@
+"""AI 를 실제로 부르는 곳 — 회사마다 다른 말을 한 가지 모양으로 맞춘다.
+
+세 가지 말투만 안다
+-------------------
+
+* `anthropic`  — Claude (Messages API)
+* `gemini`     — Google (generateContent). 글과 그림(나노바나나)
+* `openai`     — OpenAI 규격을 따르는 곳 전부. OpenAI·xAI(Grok)·퍼플렉시티·딥시크·
+                 내 PC 의 Ollama 등. **주소만 바꾸면 붙는다** — AI 를 몇 개든 넣을 수 있는 까닭
+
+지키는 것
+---------
+
+* 키는 **환경변수에서만** 읽는다. 저장소에도 기록에도 오류 문구에도 남기지 않는다.
+* 한도 초과(429)는 **재시도하지 않는다.** 기다리거나 다음 AI 로 넘긴다(CLAUDE.md 7장).
+* 모델 이름을 짐작하지 않는다. 비어 있으면 [연결 확인] 이 보여 주는 목록에서 고르게 한다.
+* 바깥 호출은 `transport` 하나로 모은다. 시험은 이것만 바꿔 끼운다.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Callable
+
+KINDS = {
+    "anthropic": "Claude (Anthropic)",
+    "gemini": "Gemini · 나노바나나 (Google)",
+    "openai": "OpenAI 규격 (OpenAI · Grok · 퍼플렉시티 · 딥시크 · Ollama 등)",
+}
+DEFAULT_BASE = {
+    "anthropic": "https://api.anthropic.com",
+    "gemini": "https://generativelanguage.googleapis.com",
+    "openai": "https://api.openai.com/v1",
+}
+TIMEOUT = 90
+
+#: (method, url, headers, body|None) -> (status, text)
+Transport = Callable[[str, str, dict, bytes | None], tuple[int, str]]
+
+
+class EngineError(RuntimeError):
+    """부르지 못했다. `kind` 로 무엇을 할지 갈린다.
+
+    * setup  — 사람이 고쳐야 한다 (키 없음, 모델 없음, 주소 틀림). 다른 AI 로 넘기지 않는다
+    * quota  — 한도. 재시도하지 않고 다음 AI 로 넘긴다
+    * failed — 그 밖. 다음 AI 로 넘긴다
+    """
+
+    def __init__(self, message: str, kind: str = "failed"):
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass
+class Answer:
+    text: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    model: str = ""
+    #: 그림이면 (파일 확장자, 바이트)
+    images: list[tuple[str, bytes]] = field(default_factory=list)
+
+
+def _http(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, str]:
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            return response.status, response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise EngineError(f"연결하지 못했습니다 ({type(exc).__name__})") from None
+
+
+def _key(provider: dict) -> str:
+    name = (provider.get("env_key") or "").strip()
+    if not name:
+        raise EngineError("키가 든 환경변수 이름이 비어 있습니다", "setup")
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise EngineError(f"서버에 `{name}` 이 없습니다. 서버 비밀 저장소에 키를 넣어 주세요", "setup")
+    return value
+
+
+def _base(provider: dict) -> str:
+    return (provider.get("base_url") or DEFAULT_BASE[provider["api_kind"]]).rstrip("/")
+
+
+def _headers(provider: dict, key: str) -> dict:
+    kind = provider["api_kind"]
+    if kind == "anthropic":
+        return {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    if kind == "gemini":
+        return {"x-goog-api-key": key, "content-type": "application/json"}
+    return {"authorization": f"Bearer {key}", "content-type": "application/json"}
+
+
+def _fail(status: int, text: str, key: str) -> EngineError:
+    """오류를 사람 말로. 응답에 키가 섞여 나와도 화면에 안 보이게 지운다."""
+    try:
+        data = json.loads(text)
+        err = data.get("error", data)
+        detail = err.get("message") if isinstance(err, dict) else str(err)
+    except (ValueError, AttributeError):
+        detail = text[:200]
+    detail = str(detail or "").replace(key, "***")[:200]
+    if status in (401, 403):
+        return EngineError(f"키가 맞지 않거나 권한이 없습니다 ({status}) {detail}", "setup")
+    if status == 404:
+        return EngineError(f"모델 이름이나 주소가 틀렸습니다 (404) {detail}", "setup")
+    if status == 429:
+        return EngineError(f"한도에 닿았습니다 (429) {detail}", "quota")
+    return EngineError(f"AI 쪽 오류 ({status}) {detail}")
+
+
+def _call(provider: dict, method: str, url: str, payload: dict | None, transport: Transport | None) -> dict:
+    key = _key(provider)
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    status, text = (transport or _http)(method, url, _headers(provider, key), body)
+    if status >= 400:
+        raise _fail(status, text, key)
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise EngineError("AI 의 답을 읽지 못했습니다") from None
+
+
+def list_models(provider: dict, transport: Transport | None = None) -> list[str]:
+    """쓸 수 있는 모델 이름. 돈이 들지 않는 호출이라 [연결 확인] 에 쓴다."""
+    kind = _kind(provider)
+    base = _base(provider)
+    if kind == "anthropic":
+        data = _call(provider, "GET", f"{base}/v1/models", None, transport)
+        return [m["id"] for m in data.get("data", [])]
+    if kind == "gemini":
+        data = _call(provider, "GET", f"{base}/v1beta/models", None, transport)
+        return [m["name"].removeprefix("models/") for m in data.get("models", [])]
+    data = _call(provider, "GET", f"{base}/models", None, transport)
+    return [m["id"] for m in data.get("data", [])]
+
+
+def _kind(provider: dict) -> str:
+    kind = provider.get("api_kind") or ""
+    if kind not in KINDS:
+        raise EngineError("이 AI 의 말투(회사 규격)를 정해 주세요", "setup")
+    return kind
+
+
+def _model(provider: dict) -> str:
+    model = (provider.get("model") or "").strip()
+    if not model:
+        raise EngineError("쓸 모델이 비어 있습니다. [연결 확인] 을 누르면 쓸 수 있는 모델 이름이 나옵니다", "setup")
+    return model
+
+
+def ask(provider: dict, system: str, user: str, *, want_image: bool = False,
+        max_tokens: int = 4000, transport: Transport | None = None) -> Answer:
+    """한 번 묻고 한 번 답받는다."""
+    kind, model, base = _kind(provider), _model(provider), _base(provider)
+
+    if kind == "anthropic":
+        if want_image:
+            raise EngineError("Claude 는 그림을 만들지 않습니다. 이미지 업무는 다른 AI 에 맡겨 주세요", "setup")
+        data = _call(provider, "POST", f"{base}/v1/messages", {
+            "model": model, "max_tokens": max_tokens, "system": system,
+            "messages": [{"role": "user", "content": user}]}, transport)
+        text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+        usage = data.get("usage", {})
+        return Answer(text, usage.get("input_tokens", 0), usage.get("output_tokens", 0), model)
+
+    if kind == "gemini":
+        payload: dict = {"contents": [{"role": "user", "parts": [{"text": user}]}]}
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+        data = _call(provider, "POST", f"{base}/v1beta/models/{model}:generateContent", payload, transport)
+        answer = Answer(model=model)
+        for cand in data.get("candidates", [])[:1]:
+            for part in cand.get("content", {}).get("parts", []):
+                if "text" in part:
+                    answer.text += part["text"]
+                blob = part.get("inlineData") or part.get("inline_data")
+                if blob and blob.get("data"):
+                    mime = blob.get("mimeType") or blob.get("mime_type") or "image/png"
+                    answer.images.append((mime.split("/")[-1].replace("jpeg", "jpg"),
+                                          base64.b64decode(blob["data"])))
+        usage = data.get("usageMetadata", {})
+        answer.tokens_in = usage.get("promptTokenCount", 0)
+        answer.tokens_out = usage.get("candidatesTokenCount", 0)
+        if want_image and not answer.images:
+            raise EngineError("그림이 오지 않았습니다. 그림을 만드는 모델 이름인지 확인해 주세요", "setup")
+        if not want_image and not answer.text:
+            raise EngineError("빈 답이 왔습니다")
+        return answer
+
+    if want_image:
+        raise EngineError("이 연결로는 아직 그림을 만들지 않습니다. 이미지는 Gemini(나노바나나) 연결에 맡겨 주세요", "setup")
+    messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": user}]
+    data = _call(provider, "POST", f"{base}/chat/completions",
+                 {"model": model, "messages": messages}, transport)
+    choices = data.get("choices") or [{}]
+    text = (choices[0].get("message") or {}).get("content") or ""
+    if not text:
+        raise EngineError("빈 답이 왔습니다")
+    usage = data.get("usage", {})
+    return Answer(text, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), model)

@@ -45,8 +45,11 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   확정(2회차): **17번 프로그램**, Cloud Run, AI 계정은 [+ 추가]로 제한 없이 + AI 별 «업무 지시서»
   (예: 조사=Gemini, 이미지=나노바나나, 동영상=Grok). «Dust» 는 **Claude Duet** 이었다 — Claude 연결 문(MCP) 하나로
   대화창·Duet 이 함께 붙는다. 블로그 발행: 대시보드는 «발행 대기» 목록까지, 올리는 손은 사장님의 Aside·확장 프로그램
-  (대시보드에 로그인 화면을 누르는 기능은 넣지 않는다). **1단계(뼈대·화면 틀) 시작 허락을 기다리는 중.**
-  단계가 끝날 때마다 그 문서의 단계표 상태를 고친다. 원본은 `src/page.txt`, `src/rounds/*.txt`.
+  (대시보드에 로그인 화면을 누르는 기능은 넣지 않는다). Duet 은 선택 — 말로 시키는 창구로만, 실행·예약은 서버가.
+  **1·2단계 완료(2026-12-11)**: `products/routine-hub/` — 화면 틀, AI 등록·업무 지시서·담당표, 연결 확인,
+  명령 한 줄 실행(Claude·Gemini·OpenAI 규격, 막히면 다음 AI), 승인함→발행 대기. 시험은 가짜 AI 서버로 44개 통과.
+  **실제 키로는 아직 못 불러 봄**(이 작업 환경에 키 없음). 동영상은 서버에서 아직 안 만듦.
+  다음은 3단계(루틴 예약 실행). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.
 
 ## 로컬 화면 시험 (진짜 AI 없이)
@@ -71,6 +74,8 @@ fuser -k 8793/tcp                                 # 끄기 (pkill -f 는 셸까�
 
 ## 번호별 작업 (CLAUDE.md 11장 · PROGRAMS.md)
 - `python -m tools.programs list | scope N | test N | guard N | doc`
+- 2026-12-11: 새로 받은 작업 환경에서는 2·14·16번 등의 시험이 약 80건 실패한다 — `.gitignore` 의 `data/` 때문에
+  `products/*/data/` 파일(단가표 등)이 저장소에 없다. 17번과 무관, 고치지 않고 사장님께 보고만 함.
 - 2026-10-02 기준 `test N`: 2~16번 모두 통과. 1번만 점검 실패 — `.env` 의 KEYSERVER_URL 이 이 작업 환경에 없어서
   (사장님 PC·서버에선 있음, 고칠 것 아님).
 - 점검 종료 코드는 대시보드(core/runner.py)와 같게 읽는다: 0 성공 · 2 주의(결과 나옴, ⚠ 볼 것) · 그 밖 실패.

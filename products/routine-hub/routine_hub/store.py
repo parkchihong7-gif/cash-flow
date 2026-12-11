@@ -57,9 +57,22 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 """
 
 CADENCE = {"daily": "매일", "weekly": "매주", "hourly": "매시간", "manual": "손으로"}
-RUN_STATUS = {"ok": "성공", "failed": "실패", "waiting": "기다림", "running": "도는 중"}
+RUN_STATUS = {"ok": "성공", "failed": "실패", "waiting": "기다림", "running": "도는 중",
+              "pc": "PC 할 일"}
 APPROVAL_STATUS = {"draft": "승인 기다림", "approved": "발행 대기",
                    "rejected": "버림", "published": "발행함"}
+#: 나중 단계에서 붙인 칸. 예전 파일을 열어도 깨지지 않게 없으면 더한다.
+MIGRATIONS = [
+    ("providers", "api_kind", "TEXT DEFAULT ''"),
+    ("providers", "base_url", "TEXT DEFAULT ''"),
+    ("providers", "status_note", "TEXT DEFAULT ''"),
+    ("providers", "checked", "TEXT DEFAULT ''"),
+    ("runs", "result", "TEXT DEFAULT ''"),
+    ("runs", "tokens_in", "INTEGER DEFAULT 0"),
+    ("runs", "tokens_out", "INTEGER DEFAULT 0"),
+]
+API_KINDS = ("anthropic", "gemini", "openai")
+
 DEFAULT_SETTINGS = {"monthly_budget_won": "50000", "ai_label": "1", "notify": ""}
 
 
@@ -77,6 +90,10 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.executescript(SCHEMA)
+            for table, column, spec in MIGRATIONS:
+                have = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                if column not in have:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
 
     @contextmanager
     def _db(self):
@@ -101,7 +118,7 @@ class Store:
                      vendor: str = "", model: str = "", env_key: str = "",
                      tasks: str | list[str] = "", instructions: str = "",
                      daily_limit: int = 0, monthly_won: int = 0, fallback: str = "",
-                     example: bool = False) -> int:
+                     api_kind: str = "", base_url: str = "", example: bool = False) -> int:
         name = (name or "").strip()
         if not name:
             raise StoreError("AI 이름을 적어 주세요")
@@ -112,15 +129,61 @@ class Store:
         if _looks_like_secret(env_key):
             raise StoreError("키 값이 아니라 **키가 들어 있는 환경변수 이름**을 적어 주세요 (예: GEMINI_API_KEY)")
         words = tasks if isinstance(tasks, list) else split_tasks(tasks)
+        api_kind = api_kind if api_kind in API_KINDS else guess_kind(name, vendor)
+        base_url = _clean_url(base_url)
         with self._db() as db:
             cur = db.execute(
                 "INSERT INTO providers(name,vendor,connect,plan,model,env_key,tasks,instructions,"
-                "daily_limit,monthly_won,fallback,example,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "daily_limit,monthly_won,fallback,example,created,api_kind,base_url)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, vendor, connect, plan if plan in ("free", "paid") else "paid", model,
                  env_key.strip(), ", ".join(words), instructions.strip(),
                  max(0, int(daily_limit or 0)), max(0, int(monthly_won or 0)), fallback.strip(),
-                 int(example), _now()))
+                 int(example), _now(), api_kind, base_url))
             return cur.lastrowid
+
+    def provider(self, provider_id: int) -> dict:
+        for row in self.providers():
+            if row["id"] == provider_id:
+                return row
+        raise StoreError("그 번호의 AI 가 없습니다")
+
+    def update_provider(self, provider_id: int, **changes) -> None:
+        """업무 지시서 고치기. 넘긴 칸만 바꾼다."""
+        self.provider(provider_id)
+        allowed = {"model", "env_key", "tasks", "instructions", "daily_limit", "monthly_won",
+                   "fallback", "api_kind", "base_url"}
+        clean = {}
+        for key, value in changes.items():
+            if key not in allowed:
+                raise StoreError("고칠 수 없는 칸입니다")
+            if key == "env_key" and _looks_like_secret(value):
+                raise StoreError("키 값이 아니라 **키가 들어 있는 환경변수 이름**을 적어 주세요 (예: GEMINI_API_KEY)")
+            if key == "tasks":
+                value = ", ".join(split_tasks(value))
+            if key == "api_kind" and value not in API_KINDS:
+                raise StoreError("회사 규격은 Claude · Gemini · OpenAI 규격 중에서 고릅니다")
+            if key == "base_url":
+                value = _clean_url(value)
+            if key in ("daily_limit", "monthly_won"):
+                value = max(0, int(value or 0))
+            clean[key] = value.strip() if isinstance(value, str) else value
+        if not clean:
+            return
+        with self._db() as db:
+            db.execute(f"UPDATE providers SET {', '.join(k + '=?' for k in clean)}, status='unchecked' "
+                       "WHERE id=?", (*clean.values(), provider_id))
+
+    def set_provider_status(self, provider_id: int, status: str, note: str = "") -> None:
+        with self._db() as db:
+            db.execute("UPDATE providers SET status=?, status_note=?, checked=? WHERE id=?",
+                       (status, note[:300], _now(), provider_id))
+
+    def calls_today(self, name: str) -> int:
+        """오늘 이 AI 를 부른 횟수(성공한 것). 하루 한도를 지키는 데 쓴다."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        return self._rows("SELECT COUNT(*) AS n FROM runs WHERE provider=? AND status='ok' "
+                          "AND example=0 AND started LIKE ?", name, today + "%")[0]["n"]
 
     def providers(self, only_enabled: bool = False) -> list[dict]:
         rows = self._rows("SELECT * FROM providers ORDER BY id")
@@ -186,15 +249,16 @@ class Store:
     # ───────────────────────────────────────────── 실행 기록
     def add_run(self, title: str, *, routine_id: int | None = None, source: str = "화면",
                 provider: str = "", status: str = "waiting", seconds: float = 0,
-                cost_won: int = 0, note: str = "", started: str = "", example: bool = False) -> int:
+                cost_won: int = 0, note: str = "", started: str = "", example: bool = False,
+                result: str = "", tokens_in: int = 0, tokens_out: int = 0) -> int:
         if not (title or "").strip():
             raise StoreError("시킬 일을 적어 주세요")
         with self._db() as db:
             cur = db.execute(
-                "INSERT INTO runs(routine_id,title,source,started,seconds,provider,cost_won,status,note,example)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs(routine_id,title,source,started,seconds,provider,cost_won,status,note,"
+                "example,result,tokens_in,tokens_out) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (routine_id, title.strip(), source, started or _now(), seconds, provider,
-                 cost_won, status, note, int(example)))
+                 cost_won, status, note[:500], int(example), result, tokens_in, tokens_out))
             return cur.lastrowid
 
     def runs(self, limit: int = 50) -> list[dict]:
@@ -286,6 +350,23 @@ class Store:
             "spent": self.spent_won(),
             "budget": int(self.settings()["monthly_budget_won"] or 0),
         }
+
+
+def guess_kind(name: str, vendor: str = "") -> str:
+    """이름·회사로 회사 규격을 짐작한다. 모르면 가장 널리 쓰는 OpenAI 규격."""
+    text = f"{name} {vendor}".lower()
+    if "claude" in text or "anthropic" in text:
+        return "anthropic"
+    if "gemini" in text or "google" in text or "나노바나나" in text:
+        return "gemini"
+    return "openai"
+
+
+def _clean_url(url: str) -> str:
+    url = (url or "").strip().rstrip("/")
+    if url and not url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+        raise StoreError("주소는 https:// 로 시작해야 합니다 (내 PC 의 Ollama 는 http://localhost 가능)")
+    return url
 
 
 def _looks_like_secret(text: str) -> bool:

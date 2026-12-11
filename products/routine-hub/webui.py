@@ -7,7 +7,7 @@
 * 글·그림·영상이 든 루틴은 **승인함을 거치게** 한다 (끌 수 없다)
 * **발행 대기에는 승인된 것만** 보인다. 올리는 일은 이 프로그램이 하지 않는다
 
-1단계에서는 저장까지만 된다. 실제로 AI 를 부르고 제때 돌리는 것은 2·3단계다.
+2단계부터 명령 한 줄은 실제로 AI 를 부른다. 루틴을 제때 돌리는 것은 3단계다.
 화면 곳곳의 «아직» 표시는 `routine_hub/stages.py` 의 단계표를 따라 사라진다.
 """
 
@@ -23,6 +23,8 @@ if str(BASE_DIR) not in sys.path:
 from core.console import Console, FileLoc, ManualTask, Stat, Tab, Todo, Trouble  # noqa: E402
 from core.webui import Field, Note, Panel, Table, WebUI                          # noqa: E402
 
+from routine_hub import runner                                                   # noqa: E402
+from routine_hub.engines import KINDS                                            # noqa: E402
 from routine_hub.seed import seed                                                # noqa: E402
 from routine_hub.stages import DONE, NOW, STAGES, summary                        # noqa: E402
 from routine_hub.store import (                                                  # noqa: E402
@@ -69,8 +71,10 @@ def _command_panel(store: Store) -> Panel:
     return Panel(
         key="command", title="한 줄로 시키기",
         intro="할 일을 적고 맡을 AI 를 고릅니다. «알아서» 를 고르면 업무별 담당표대로 갑니다.",
-        notes=[Note("2·5단계에서 실제로 실행됩니다", NOT_YET + ". 보낸 명령은 **실행 기록**에 "
-                    "«기다림» 으로 남습니다.", tone="warn")],
+        notes=[Note("보내면 바로 AI 를 부릅니다",
+                    "담당 AI 가 막히면(키 없음·한도) 다음 순위로 넘어갑니다. 글·그림은 **승인함**으로, "
+                    "그 밖의 답은 **실행 기록**에 남습니다. 답이 올 때까지 화면이 잠시 멈춥니다. "
+                    "주소를 직접 읽어 오는 일은 5단계에서 붙습니다.")],
         fields=[
             Field("text", "시킬 일", "textarea", rows=3, required=True,
                   placeholder="이 주소 3개를 읽고 차이를 표로 정리해 줘"),
@@ -202,25 +206,81 @@ def _runs_panel(store: Store) -> Panel:
                     note="«어디서 시킴» 은 화면·예약·Claude Duet·Aside·텔레그램 중 하나입니다."))
 
 
+def _result_panel(store: Store) -> Panel:
+    done = [r for r in store.runs() if r.get("result")]
+    if not done:
+        return Panel(key="result", title="가장 최근 답",
+                     intro="아직 받은 답이 없습니다. **명령** 탭에서 한 줄 보내 보세요.")
+    last = done[0]
+    return Panel(
+        key="result", title=f"가장 최근 답 — {last['provider']} · {last['started']}",
+        intro=f"시킨 일: {last['title'][:120]}",
+        lines=[line for line in last["result"][:6000].splitlines() if line.strip()])
+
+
 def _providers_panel(store: Store) -> Panel:
     rows, tones = [], []
     for p in store.providers():
-        state = "꺼짐" if not p["enabled"] else ("PC 에서 실행" if p["connect"] == "pc" else "연결 확인 전")
+        state, tone = _provider_state(p)
         limit = " · ".join(x for x in (
             f"하루 {p['daily_limit']}번" if p["daily_limit"] else "",
             f"월 {_won(p['monthly_won'])}" if p["monthly_won"] else "") if x) or "한도 없음"
         rows.append([str(p["id"]), p["name"] + (" (예시)" if p["example"] else ""),
                      f"{PLAN_LABEL[p['plan']]} · {CONNECT_LABEL[p['connect']]}",
+                     (p["model"] or "모델 미정") if p["connect"] == "api" else "—",
                      p["tasks"] or "—", p["instructions"] or "—", limit,
                      p["fallback"] or "—", state])
-        tones.append("" if p["enabled"] else "warn")
+        tones.append(tone)
     return Panel(
         key="providers", title=f"등록된 AI {len(rows)}개 — 개수 제한 없음",
-        notes=[Note("2단계에서 [연결 확인] 이 붙습니다",
-                    "지금은 등록과 업무 지시서 저장까지 됩니다. 키는 이 화면에 넣지 않고 "
-                    "서버 비밀 저장소에 둡니다.", tone="warn")],
-        table=Table(headers=["번호", "이름", "계정", "맡는 일", "세부 지시", "한도", "막히면", "상태"],
+        notes=[Note("키는 이 화면에 넣지 않습니다",
+                    "서버 비밀 저장소(환경변수)에 넣고, 여기에는 그 **이름**만 적습니다. "
+                    "넣은 뒤 아래 **연결 확인**을 누르면 초록으로 바뀝니다. 확인은 돈이 들지 않습니다.")],
+        table=Table(headers=["번호", "이름", "계정", "모델", "맡는 일", "세부 지시", "한도", "막히면", "상태"],
                     rows=rows, tones=tones))
+
+
+def _provider_state(p: dict) -> tuple[str, str]:
+    if not p["enabled"]:
+        return "꺼짐", "warn"
+    if p["connect"] == "pc":
+        return "PC 에서 실행", ""
+    note = f" — {p['status_note']}" if p.get("status_note") else ""
+    return {"ok": ("연결됨", "ok"),
+            "nomodel": ("연결됨 · 모델을 정해 주세요" + note, "warn"),
+            "failed": ("안 됨" + note, "bad")}.get(p["status"], ("연결 확인 전", ""))
+
+
+def _provider_options(store: Store, only_api: bool = False) -> list[str]:
+    rows = [p for p in store.providers() if not only_api or p["connect"] == "api"]
+    return [f"{p['id']} — {p['name']}" for p in rows] or ["— AI 가 없습니다 —"]
+
+
+def _provider_check_panel(store: Store) -> Panel:
+    return Panel(
+        key="provider_check", title="연결 확인",
+        intro="키와 주소가 맞는지 봅니다. 그 회사의 «모델 목록» 만 물어보므로 **돈이 들지 않습니다.** "
+              "모델을 아직 안 정했으면 쓸 수 있는 모델 이름을 알려 드립니다.",
+        fields=[Field("provider", "어느 AI", "select",
+                      options=["전체"] + _provider_options(store, only_api=True))],
+        action="do:provider_check", action_label="연결 확인")
+
+
+def _provider_edit_panel(store: Store) -> Panel:
+    return Panel(
+        key="provider_edit", title="업무 지시서 고치기",
+        intro="고칠 칸만 적습니다. **비워 둔 칸은 그대로** 둡니다.",
+        fields=[
+            Field("provider", "어느 AI", "select", options=_provider_options(store)),
+            Field("model", "쓸 모델", "text", placeholder="연결 확인이 알려 준 이름을 그대로"),
+            Field("tasks", "맡는 일 (쉼표로 여러 개)", "text", placeholder="단순 정보 확인, 웹사이트 조사"),
+            Field("instructions", "세부 지시", "textarea", rows=3),
+            Field("fallback", "막히면 넘길 AI 이름", "text"),
+            Field("daily_limit", "하루 몇 번까지", "text", placeholder="비우면 그대로 · 0 = 제한 없음"),
+            Field("env_key", "키가 든 환경변수 이름", "text"),
+            Field("base_url", "주소 (OpenAI 규격일 때)", "text", placeholder="https://api.x.ai/v1"),
+        ],
+        action="do:provider_edit", action_label="고치기")
 
 
 def _provider_add_panel() -> Panel:
@@ -236,7 +296,13 @@ def _provider_add_panel() -> Panel:
             Field("vendor", "회사", "text", placeholder="Google"),
             Field("connect", "연결 방식", "select", default=CONNECT["api"], options=list(CONNECT.values())),
             Field("plan", "요금", "select", default="유료", options=["유료", "무료"]),
-            Field("model", "쓸 모델", "text", placeholder="비우면 그 회사의 기본 모델"),
+            Field("api_kind", "회사 규격", "select", default="이름 보고 알아서",
+                  options=["이름 보고 알아서"] + list(KINDS.values()),
+                  help="Grok·퍼플렉시티·딥시크·Ollama 는 «OpenAI 규격» 이고 아래 주소를 적습니다."),
+            Field("base_url", "주소 (OpenAI 규격일 때)", "text", placeholder="https://api.x.ai/v1",
+                  help="OpenAI 자체면 비웁니다."),
+            Field("model", "쓸 모델", "text", placeholder="모르면 비우고, 넣은 뒤 [연결 확인]",
+                  help="모델 이름은 회사마다 자주 바뀝니다. 연결 확인이 지금 쓸 수 있는 이름을 알려 줍니다."),
             Field("env_key", "키가 든 환경변수 이름", "text", placeholder="GEMINI_API_KEY",
                   help="**키 값을 여기 적지 마세요.** 이름만 적습니다. «PC 에서 실행» 이면 비웁니다."),
             Field("tasks", "맡는 일 (쉼표로 여러 개)", "textarea", rows=2,
@@ -374,11 +440,12 @@ def console(program, ctx) -> Console:
             panels=[_queue_panel(store)]),
         Tab(key="runs", label="실행 기록", icon="📜", group="일하는 자리",
             intro="언제·어느 AI 가·얼마를 써서·어떻게 끝났는지.",
-            panels=[with_examples(_runs_panel(store))]),
+            panels=[with_examples(_runs_panel(store)), _result_panel(store)]),
         Tab(key="providers", label="AI 연결·담당표", icon="🤖", group="연결",
             intro="AI 를 **몇 개든** 등록하고, AI 마다 맡는 일과 세부 지시를 적습니다.",
-            panels=[with_examples(_providers_panel(store)), _assign_panel(store),
-                    _provider_add_panel(), _provider_toggle_panel(store)], admin_only=True),
+            panels=[with_examples(_providers_panel(store)), _provider_check_panel(store),
+                    _assign_panel(store), _provider_add_panel(), _provider_edit_panel(store),
+                    _provider_toggle_panel(store)], admin_only=True),
         Tab(key="links", label="Claude·Duet·Aside", icon="🔌", group="연결",
             intro="명령이 들어오는 문과, PC 로 일을 넘기는 길입니다.",
             panels=_links_panels(), admin_only=True),
@@ -438,8 +505,14 @@ def console(program, ctx) -> Console:
                 someday="같은 회사의 API 키를 받으면 서버가 직접 합니다."),
         ],
         troubles=[
-            Trouble("루틴이 제때 안 돈다", "1단계에서는 아직 돌지 않습니다. **제작 현황** 탭에서 3단계가 "
+            Trouble("루틴이 제때 안 돈다", "예약 실행은 3단계에서 붙습니다. **제작 현황** 탭에서 3단계가 "
                     "«완료» 인지 보세요."),
+            Trouble("연결 확인이 «서버에 … 이 없습니다» 라고 한다", "그 이름의 환경변수가 서버에 없습니다. "
+                    "서버 비밀 저장소에 키를 넣고 서버를 다시 띄운 뒤 눌러 보세요."),
+            Trouble("연결 확인이 «모델이 목록에 없습니다» 라고 한다", "모델 이름이 바뀐 것입니다. 알려 준 목록에서 "
+                    "골라 **업무 지시서 고치기** 에 적으세요."),
+            Trouble("명령을 보냈는데 다른 AI 가 답했다", "1순위 AI 가 막혀 다음 순위로 넘어간 것입니다. "
+                    "실행 기록의 «결과» 칸에 건너뛴 까닭이 적힙니다."),
             Trouble("루틴 줄이 빨갛다", "그 단계를 맡을 AI 가 없습니다. **AI 연결·담당표** 에서 "
                     "«맡는 일» 에 그 업무를 적은 AI 를 넣으세요."),
             Trouble("승인이 안 된다", "**확인한 사람 이름**을 적어야 합니다."),
@@ -456,7 +529,7 @@ def console(program, ctx) -> Console:
             FileLoc("업무 낱말", "products/routine-hub/routine_hub/tasks.py"),
         ],
         admin_intro=f"AI **{counts['providers']}개**, 루틴 **{counts['routines']}개**가 등록돼 있습니다. "
-                    f"지금은 1단계(화면 틀)라 저장까지 됩니다.",
+                    f"명령 한 줄은 바로 실행되고, 루틴을 제때 돌리는 것은 다음 단계입니다.",
         client_intro="AI 가 준비한 것을 **보고 승인**하는 화면입니다. 이 화면에서 글을 올리지는 않습니다.",
         custom=True,
     )
@@ -496,11 +569,8 @@ def _handle(store: Store, action: str, form: dict) -> str:
         text = str(form.get("text") or "").strip()
         task = str(form.get("task") or "")
         chosen = str(form.get("provider") or AUTO)
-        who = store.pick(task) if chosen == AUTO else chosen
-        if not who:
-            raise StoreError(f"«{task}» 을 맡을 AI 가 없습니다. AI 연결·담당표에서 정해 주세요")
-        store.add_run(text, provider=who, note="실행은 2단계부터")
-        return f"saved=명령을 받았습니다 · 담당 {who} · 실행 기록에 «기다림» 으로 남김"
+        out = runner.run_command(store, text, task, "" if chosen == AUTO else chosen)
+        return ("error=" if out["status"] == "failed" else "saved=") + out["message"]
 
     if action == "routine_add":
         cadence = {v: k for k, v in CADENCE.items()}.get(str(form.get("cadence") or ""), "daily")
@@ -523,11 +593,35 @@ def _handle(store: Store, action: str, form: dict) -> str:
             plan="free" if str(form.get("plan")) == "무료" else "paid",
             vendor=str(form.get("vendor") or ""), model=str(form.get("model") or ""),
             env_key=str(form.get("env_key") or ""), tasks=str(form.get("tasks") or ""),
+            api_kind={v: k for k, v in KINDS.items()}.get(str(form.get("api_kind") or ""), ""),
+            base_url=str(form.get("base_url") or ""),
             instructions=str(form.get("instructions") or ""),
             daily_limit=_int(form, "daily_limit", "하루 한도"),
             monthly_won=_int(form, "monthly_won", "월 한도"),
             fallback=str(form.get("fallback") or ""))
         return f"saved=AI 를 넣었습니다 · 지금 {len(store.providers())}개"
+
+    if action == "provider_check":
+        picked = str(form.get("provider") or "전체")
+        ids = ([p["id"] for p in store.providers(only_enabled=True) if p["connect"] == "api"]
+               if picked == "전체" else [_pick_id(picked)])
+        if not ids:
+            raise StoreError("확인할 AI 가 없습니다")
+        results = [runner.check_provider(store, pid) for pid in ids]
+        text = " / ".join(r["message"] for r in results)
+        return ("saved=" if all(r["ok"] for r in results) else "error=") + text
+
+    if action == "provider_edit":
+        pid = _pick_id(form.get("provider"))
+        changes = {k: str(form.get(k)).strip() for k in
+                   ("model", "tasks", "instructions", "fallback", "env_key", "base_url")
+                   if str(form.get(k) or "").strip()}
+        if str(form.get("daily_limit") or "").strip():
+            changes["daily_limit"] = _int(form, "daily_limit", "하루 한도")
+        if not changes:
+            raise StoreError("고칠 칸을 하나 이상 적어 주세요")
+        store.update_provider(pid, **changes)
+        return "saved=고쳤습니다 · 연결 확인을 다시 눌러 주세요"
 
     if action == "provider_toggle":
         on = store.toggle_provider(_pick_id(form.get("provider")))

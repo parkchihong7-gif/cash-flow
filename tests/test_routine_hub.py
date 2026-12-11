@@ -1,4 +1,4 @@
-"""17번 AI 루틴 대시보드 테스트 (1단계 — 화면 틀과 저장소).
+"""17번 AI 루틴 대시보드 테스트 (1단계 화면 틀·저장소, 2단계 AI 연결·명령 실행).
 
 핵심 검사 넷:
 1. **개수 제한이 없는가** (AI 계정도 루틴도)
@@ -16,6 +16,7 @@ import pytest
 from conftest import load_product_cli
 from core.registry import Registry
 from core.webui import load_handler
+from routine_hub import engines, runner
 from routine_hub.seed import seed
 from routine_hub.stages import DONE, STAGES, summary
 from routine_hub.store import Store, StoreError
@@ -178,7 +179,9 @@ def test_화면_동작(program):
     assert go("published", item="1 — x").startswith("saved=")
     assert go("settings", monthly_budget_won="abc").startswith("error=")
     assert go("settings", monthly_budget_won="30000", ai_label="on") == "saved=1"
-    assert go("command", text="값 확인", task="단순 정보 확인", provider="알아서 (담당표대로)").startswith("saved=")
+    # 예시 AI 는 모델이 비어 있다: 부르지 못하고, 무엇을 하면 되는지 알려 준다.
+    out = go("command", text="값 확인", task="단순 정보 확인", provider="알아서 (담당표대로)")
+    assert out.startswith("error=") and "연결 확인" in out
     assert go("clear_examples").startswith("saved=")
     assert go("nope").startswith("error=")
 
@@ -215,3 +218,209 @@ def test_예시_요약은_저장소를_건드리지_않는다(tmp_path, monkeypa
     out = capsys.readouterr().out
     assert "예시 값" in out and "나노바나나" in out
     assert not target.exists()
+
+
+# ═════════════════════════════════════════════ 2단계 — AI 연결과 명령 실행
+# 바깥 호출은 transport 하나로 모여 있다. 시험은 진짜 AI 를 부르지 않는다.
+import json  # noqa: E402
+
+SECRET = "test-key-not-real-0001"
+
+
+class Fake:
+    """가짜 AI 서버. 받은 요청을 적어 두고 정해 둔 답을 준다."""
+
+    def __init__(self, replies=None):
+        self.calls = []
+        self.replies = replies or {}
+
+    def __call__(self, method, url, headers, body):
+        self.calls.append((method, url, headers, json.loads(body) if body else None))
+        for part, reply in self.replies.items():
+            if part in url:
+                return reply
+        if url.endswith("/models"):
+            return 200, json.dumps({"data": [{"id": "m-1"}, {"id": "m-2"}],
+                                    "models": [{"name": "models/g-1"}, {"name": "models/g-img"}]})
+        if "generateContent" in url:
+            return 200, json.dumps({"candidates": [{"content": {"parts": [{"text": "제미나이 답"}]}}],
+                                    "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3}})
+        if "/v1/messages" in url:
+            return 200, json.dumps({"content": [{"type": "text", "text": "클로드 답"}],
+                                    "usage": {"input_tokens": 5, "output_tokens": 2}})
+        return 200, json.dumps({"choices": [{"message": {"content": "오픈 규격 답"}}],
+                                "usage": {"prompt_tokens": 4, "completion_tokens": 1}})
+
+
+@pytest.fixture
+def keys(monkeypatch):
+    for name in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY"):
+        monkeypatch.setenv(name, SECRET)
+
+
+@pytest.fixture
+def team(store, keys):
+    store.add_provider("Gemini", env_key="GEMINI_API_KEY", model="g-1",
+                       tasks="단순 정보 확인, 요약", instructions="표로 답하기", fallback="Claude")
+    store.add_provider("Claude", env_key="ANTHROPIC_API_KEY", model="c-1", tasks="글쓰기, 요약")
+    store.add_provider("Grok", env_key="XAI_API_KEY", model="x-1", tasks="번역",
+                       base_url="https://api.x.ai/v1")
+    return store
+
+
+def test_회사_규격을_이름으로_짐작한다(team):
+    kinds = {p["name"]: p["api_kind"] for p in team.providers()}
+    assert kinds == {"Gemini": "gemini", "Claude": "anthropic", "Grok": "openai"}
+
+
+def test_세_규격_모두_부르고_지시서가_들어간다(team):
+    fake = Fake()
+    out = runner.run_command(team, "오늘 날짜", "단순 정보 확인", transport=fake)
+    assert out["status"] == "ok" and out["provider"] == "Gemini"
+    method, url, headers, body = fake.calls[-1]
+    assert "/v1beta/models/g-1:generateContent" in url and headers["x-goog-api-key"] == SECRET
+    assert "표로 답하기" in body["systemInstruction"]["parts"][0]["text"]
+
+    out = runner.run_command(team, "옮겨 줘", "번역", transport=fake)
+    assert out["provider"] == "Grok" and fake.calls[-1][1] == "https://api.x.ai/v1/chat/completions"
+    assert fake.calls[-1][2]["authorization"] == f"Bearer {SECRET}"
+
+    out = runner.run_command(team, "한 줄 써 줘", "글쓰기", transport=fake)
+    assert out["provider"] == "Claude" and fake.calls[-1][2]["x-api-key"] == SECRET
+    run = team.runs()[0]
+    assert run["tokens_in"] == 5 and "클로드 답" in run["result"]
+
+
+def test_글은_승인함으로_가고_AI_표시가_붙는다(team):
+    runner.run_command(team, "소개 글", "글쓰기", transport=Fake())
+    waiting = team.approvals("draft")
+    assert len(waiting) == 1 and runner.AI_MARK in waiting[0]["body"]
+    assert team.publish_queue() == []                 # 승인 전에는 발행 대기에 없다
+    runner.run_command(team, "오늘 날짜", "단순 정보 확인", transport=Fake())
+    assert len(team.approvals("draft")) == 1          # 단순 확인은 승인함에 안 쌓인다
+
+
+def test_AI_표시를_끄면_안_붙는다(team):
+    team.set_setting("ai_label", "0")
+    runner.run_command(team, "오늘 날짜", "단순 정보 확인", transport=Fake())
+    assert runner.AI_MARK not in team.runs()[0]["result"]
+
+
+def test_한도에_닿으면_재시도_없이_다음_AI_로(team):
+    fake = Fake({"generateContent": (429, json.dumps({"error": {"message": "quota"}}))})
+    out = runner.run_command(team, "줄여 줘", "요약", transport=fake)
+    assert out["status"] == "ok" and out["provider"] == "Claude"
+    assert sum("generateContent" in c[1] for c in fake.calls) == 1      # 한 번만 불렀다
+    assert "한도" in team.runs()[0]["note"]
+
+
+def test_하루_한도를_넘긴_AI_는_부르지_않는다(team):
+    team.update_provider(team.providers()[0]["id"], daily_limit=1)
+    fake = Fake()
+    assert runner.run_command(team, "하나", "요약", transport=fake)["provider"] == "Gemini"
+    assert runner.run_command(team, "둘", "요약", transport=fake)["provider"] == "Claude"
+    assert sum("generateContent" in c[1] for c in fake.calls) == 1
+
+
+def test_키가_없으면_까닭을_말하고_키_값은_새지_않는다(store, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    store.add_provider("Gemini", env_key="GEMINI_API_KEY", model="g-1", tasks="요약")
+    out = runner.run_command(store, "줄여 줘", "요약", transport=Fake())
+    assert out["status"] == "failed" and "GEMINI_API_KEY" in out["message"]
+    assert store.providers()[0]["status"] == "failed"
+
+
+def test_오류_문구에_키가_섞여_와도_지운다(team):
+    fake = Fake({"generateContent": (400, json.dumps({"error": {"message": f"bad key {SECRET}"}})),
+                 "/v1/messages": (500, "x")})
+    out = runner.run_command(team, "줄여 줘", "요약", transport=fake)
+    assert out["status"] == "failed" and SECRET not in out["message"]
+    assert all(SECRET not in (r["note"] + r["result"]) for r in team.runs())
+    assert all(SECRET not in p["status_note"] for p in team.providers())
+
+
+def test_PC_계정은_부르지_않고_PC_할_일로_남긴다(store):
+    store.add_provider("ChatGPT", connect="pc", tasks="번역")
+    fake = Fake()
+    out = runner.run_command(store, "옮겨 줘", "번역", transport=fake)
+    assert out["status"] == "pc" and not fake.calls
+    assert store.runs()[0]["status"] == "pc"
+
+
+def test_그림은_파일로_저장하고_승인함으로(team, tmp_path):
+    import base64
+    team.add_provider("나노바나나", env_key="GEMINI_API_KEY", model="g-img", tasks="이미지")
+    blob = base64.b64encode(b"PNGDATA").decode()
+    fake = Fake({"g-img:generateContent": (200, json.dumps({"candidates": [{"content": {"parts": [
+        {"inlineData": {"mimeType": "image/png", "data": blob}}]}}]}))})
+    out = runner.run_command(team, "고양이", "이미지", transport=fake, outputs=tmp_path)
+    assert out["status"] == "ok"
+    files = list(tmp_path.glob("image-*.png"))
+    assert len(files) == 1 and files[0].read_bytes() == b"PNGDATA"
+    assert files[0].name in team.approvals("draft")[0]["body"]
+
+
+def test_동영상은_아직_서버에서_만들지_않는다고_말한다(team):
+    team.add_provider("Grok 영상", env_key="XAI_API_KEY", model="v-1", tasks="동영상")
+    with pytest.raises(StoreError, match="동영상"):
+        runner.run_command(team, "6초 영상", "동영상", transport=Fake())
+
+
+def test_연결_확인(team):
+    ids = {p["name"]: p["id"] for p in team.providers()}
+    fake = Fake()
+    bad_model = runner.check_provider(team, ids["Claude"], fake)       # c-1 은 목록에 없다
+    assert not bad_model["ok"] and "m-1" in bad_model["message"]
+    team.update_provider(ids["Claude"], model="m-2")
+    assert runner.check_provider(team, ids["Claude"], fake)["ok"]
+    assert team.provider(ids["Claude"])["status"] == "ok"
+    assert all(c[0] == "GET" for c in fake.calls)                      # 돈 드는 호출이 없다
+
+    team.update_provider(ids["Gemini"], env_key="NOT_SET_ANYWHERE")
+    out = runner.check_provider(team, ids["Gemini"], fake)
+    assert not out["ok"] and "NOT_SET_ANYWHERE" in out["message"]
+
+    denied = Fake({"/models": (401, json.dumps({"error": {"message": "invalid"}}))})
+    assert "키가 맞지 않" in runner.check_provider(team, ids["Grok"], denied)["message"]
+
+
+def test_모델이_비면_목록을_알려_준다(store, keys):
+    pid = store.add_provider("Gemini", env_key="GEMINI_API_KEY", tasks="요약")
+    out = runner.check_provider(store, pid, Fake())
+    assert out["ok"] and "g-1" in out["message"]
+    assert store.provider(pid)["status"] == "nomodel"
+    with pytest.raises(engines.EngineError, match="모델"):
+        engines.ask(store.provider(pid), "", "x", transport=Fake())
+
+
+def test_주소는_https_만(store):
+    with pytest.raises(StoreError):
+        store.add_provider("X", base_url="http://example.com/v1")
+    store.add_provider("Ollama", base_url="http://localhost:11434/v1")
+
+
+def test_예전_저장소_파일을_열어도_칸이_붙는다(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE providers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, vendor TEXT, connect TEXT,"
+               " plan TEXT, model TEXT, env_key TEXT, tasks TEXT, instructions TEXT, daily_limit INTEGER,"
+               " monthly_won INTEGER, fallback TEXT, enabled INTEGER DEFAULT 1, status TEXT, example INTEGER, created TEXT)")
+    db.execute("INSERT INTO providers(name,connect,plan,tasks) VALUES('옛 AI','api','paid','요약')")
+    db.commit(); db.close()
+    assert Store(path).providers()[0]["api_kind"] == ""
+
+
+def test_화면에서_지시서를_고치고_확인한다(program, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", SECRET)
+    monkeypatch.setattr(engines, "_http", Fake())
+    handle = load_handler(program)
+    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
+    assert go("provider_edit", provider="2 — Gemini").startswith("error=")
+    assert go("provider_edit", provider="2 — Gemini", model="g-1", daily_limit="3").startswith("saved=")
+    assert go("provider_check", provider="2 — Gemini").startswith("saved=")
+    out = go("command", text="값 확인", task="단순 정보 확인", provider="알아서 (담당표대로)")
+    assert out.startswith("saved=") and "Gemini" in out
+    con = _console(program)
+    runs_tab = next(t for t in con.tabs if t.key == "runs")
+    assert any("제미나이 답" in line for p in runs_tab.panels for line in p.lines)
