@@ -66,7 +66,14 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   Cloud Run 은 포트 하나라 웹 문을 대시보드에 얹어야 함 → 공용(`dashboard/`) 수정이라 8단계에서 먼저 묻기. 시험 119개.
   사장님 이해(2026-12-11): «Claude 가 주인, Aside 가 손». 대시보드가 Aside 를 직접 깨우지는 못하고 Aside 루틴 1개가
   PC 할 일·발행 대기를 가져가는 방식임을 말씀드림(7단계).
-  휴대폰 폭에서 명령·실행 기록·AI 표가 가로로 넘침(8단계). 다음은 7단계(Aside·확장·텔레그램·주소 호출). 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
+  **7단계 완료(2026-12-11)**: PC 문 `routine_hub/hook.py`(`/hook/<열쇠>/queue` 쪽지·`queue.json`·`published`·`pc_done`·
+  `pc_failed`·`command`·`run`; 승인한 글만, «하루 발행 편수» 기본 3편까지만 내줌; 승인·지우기·설정 없음), PC 할 일 대기열
+  (`pc_jobs`, 결과가 글·그림이면 승인함으로), 텔레그램 `routine_hub/notify.py`(공식 Bot API, getUpdates 물어보기,
+  정해 둔 대화방만, 승인 없음), `python cli.py serve`(문 둘, 열쇠 서로 달라야 함). 시험 133개. 로컬 서버를 브라우저로 열어
+  [올렸습니다]·[결과 보내기] 까지 확인. **미확인: 실제 Aside 가 쪽지를 읽고 단추를 누르는지, 실제 텔레그램**(이 환경에서
+  api.telegram.org 가 안 열림). 휴대폰 폭에서 명령·실행 기록·AI 표가 가로로 넘침(8단계).
+  다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
+  깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.
 
 ## 로컬 화면 시험 (진짜 AI 없이)

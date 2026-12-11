@@ -26,12 +26,12 @@ from core.webui import Field, Note, Panel, Table, WebUI                         
 import os                                                                        # noqa: E402
 import threading                                                                 # noqa: E402
 
-from routine_hub import door, runner, schedule, web                                        # noqa: E402
+from routine_hub import door, notify, runner, schedule, web                                        # noqa: E402
 from routine_hub.engines import KINDS                                            # noqa: E402
 from routine_hub.seed import seed                                                # noqa: E402
 from routine_hub.stages import DONE, NOW, STAGES, summary                        # noqa: E402
 from routine_hub.store import (                                                  # noqa: E402
-    APPROVAL_STATUS, CADENCE, RUN_STATUS, Store, StoreError, needs_price,
+    APPROVAL_STATUS, CADENCE, PC_STATUS, RUN_STATUS, Store, StoreError, needs_price,
 )
 from routine_hub.tasks import (                                                  # noqa: E402
     ALWAYS_REVIEW, CONNECT, CONNECT_LABEL, PLAN_LABEL, STEP_ALIAS, STEP_NAMES, TASK_NAMES, TASKS, WATCH,
@@ -331,7 +331,7 @@ def _queue_panel(store: Store) -> Panel:
         notes=[
             Note("이 프로그램은 글을 올리지 않습니다",
                  "여기에는 **승인된 것만** 쌓입니다. 올리는 일은 사장님이 직접 하시거나, "
-                 "사장님 PC 의 Aside 루틴·확장 프로그램이 이 목록을 읽어 가서 합니다(7단계에서 연결). "
+                 "사장님 PC 의 Aside 루틴·확장 프로그램이 이 목록을 읽어 가서 합니다(붙이는 법은 **Claude·Duet·Aside** 탭). "
                  "아래에 펼쳐진 본문을 복사해 쓰시면 됩니다. "
                  "로그인 화면을 대신 누르는 기능은 넣지 않습니다.", tone=""),
             Note("하루에 많이 올리면 계정이 위험합니다",
@@ -593,7 +593,7 @@ def _door_panel() -> Panel:
         table=Table(headers=["할 수 있는 일", "종류", "도구 이름"], rows=rows))
 
 
-def _links_panels() -> list[Panel]:
+def _links_panels(store: Store) -> list[Panel]:
     return [
         _door_panel(),
         Panel(key="link_claude", title="Claude · Claude Duet", tone="",
@@ -604,21 +604,91 @@ def _links_panels() -> list[Panel]:
                        "프로모션이 끝나면 Duet 사용분이 요금제 주간 한도에서 빠집니다. "
                        "연결하지 않아도 모든 기능이 화면과 텔레그램으로 됩니다."),
               ]),
-        Panel(key="link_aside", title="Aside · 확장 프로그램 (사장님 PC)",
-              notes=[
-                  Note("7단계에서 연결됩니다",
-                       "① Aside → 대시보드: Aside 가 명령 주소를 불러 일을 시킵니다. "
-                       "② 대시보드 → PC: 로그인이 필요한 일은 «PC 에서 할 일» 목록에 올리고, "
-                       "Aside 루틴이나 크롬 확장 프로그램이 읽어 가서 합니다.", tone="warn"),
-                  Note("PC 가 켜져 있어야 하는 것은 이쪽뿐입니다",
-                       "서버가 맡은 루틴은 PC 를 꺼도 돕니다. «PC 에서 실행» 으로 등록한 AI 와 "
-                       "발행만 PC 가 필요합니다."),
-              ]),
-        Panel(key="link_channels", title="텔레그램 · 주소 호출 · 메일",
-              notes=[Note("7단계에서 연결됩니다",
-                          "결과 알림을 받고, 휴대폰에서 한 줄로 명령을 보냅니다. "
-                          "대시보드가 먼저 알려 드리므로 Duet 이 확인하러 올 필요가 없습니다.", tone="warn")]),
+        _aside_panel(store),
+        _telegram_panel(store),
     ]
+
+
+ASIDE_ROUTINE = (
+    "아래 주소를 열어 쪽지를 읽으세요. [PC 문 주소]\n"
+    "1) «발행할 글» 이 있으면 **위에서부터 하나만** 내 블로그에 새 글로 올립니다. 제목과 본문은 쪽지에 적힌 그대로 씁니다. "
+    "올린 뒤 그 글의 주소를 쪽지의 «올린 글 주소» 칸에 적고 [올렸습니다] 를 누릅니다.\n"
+    "2) «PC 할 일» 이 있으면 하나만 골라, 적힌 계정으로 적힌 지시대로 하고, 결과를 «결과» 칸에 붙여 [결과 보내기] 를 누릅니다. "
+    "못 하면 까닭을 적고 [못 했습니다] 를 누릅니다.\n"
+    "쪽지에 없는 일은 하지 않습니다. 할 것이 없으면 그대로 끝냅니다.")
+
+
+def _aside_panel(store: Store) -> Panel:
+    jobs = store.pc_jobs()
+    left = store.publish_left_today()
+    return Panel(
+        key="link_aside", title="Aside · 확장 프로그램 (사장님 PC) — PC 문",
+        intro="**대시보드가 일을 쥐고, PC 가 가져가서 손을 씁니다.** 대시보드는 PC 를 깨우지 못하므로, "
+              "Aside 루틴 **하나**(또는 크롬 확장 프로그램의 예약 작업 하나)가 정해 둔 때마다 PC 문 주소를 열어 "
+              "할 것이 있는지 봅니다. Aside 루틴 3개 중 1개만 쓰고, 일정과 개수는 대시보드가 쥡니다.",
+        notes=[
+            Note("① 서버에 PC 문 열기",
+                 "서버 비밀 저장소에 `ROUTINE_HUB_HOOK_TOKEN`(24자 이상, Claude 연결 문과 **다른** 열쇠)을 넣고 "
+                 "`python cli.py serve` 를 켭니다. PC 문 주소는 `https://<서버>/hook/<열쇠>/queue` 입니다. "
+                 "**주소가 곧 열쇠**이니 채팅·문서에 붙여 넣지 마세요. (클라우드에 올리는 것은 8단계)"),
+            Note("② Aside 에 루틴 하나 만들기 — 아래 글을 그대로 붙여 넣고 [PC 문 주소] 만 바꿉니다",
+                 ASIDE_ROUTINE.replace("\n", " ")),
+            Note(f"하루 발행 편수를 서버가 지킵니다 — 오늘 남은 편수 {left}편",
+                 "PC 문은 **사람이 승인한 글만**, 그것도 «하루 발행 편수»(설정·예산 탭, 기본 3편)까지만 내줍니다. "
+                 "PC 쪽이 한꺼번에 여러 편을 올려 블로그 계정이 보호조치를 받는 일을 막기 위해서입니다. "
+                 "글을 실제로 올리는 것은 사장님 PC 의 도구이고, 그 사용에 대한 책임은 사장님께 있습니다.",
+                 tone="warn"),
+            Note("주소 호출로 시키기 (Aside → 대시보드, 확장 프로그램·단축어 등)",
+                 "`POST /hook/<열쇠>/command` 에 `text`·`task` 를 보내면 명령 한 줄, `POST /hook/<열쇠>/run` 에 `id` 를 "
+                 "보내면 그 루틴을 지금 돌립니다. JSON 으로 읽으려면 `GET /hook/<열쇠>/queue.json`. "
+                 "이 문으로는 승인·지우기·설정을 못 합니다."),
+        ],
+        table=Table(headers=["번호", "PC 할 일", "쓸 계정", "업무", "넣은 때"],
+                    rows=[[str(j["id"]), j["title"], j["provider"], j["task"], j["created"] or ""] for j in jobs],
+                    note="지금 PC 에서 기다리는 일이 없습니다. «PC 에서 실행» 으로 등록한 AI 에 일이 가면 여기 쌓입니다."))
+
+
+def _telegram_panel(store: Store) -> Panel:
+    why = notify.ready(store)
+    s = store.settings()
+    return Panel(
+        key="link_channels", title="텔레그램 — 알림 받고 한 줄로 시키기",
+        intro="루틴이 끝나 승인할 것이 생겼을 때, 실패했을 때, 월 예산에 닿았을 때 알려 드립니다. "
+              "휴대폰에서 봇에게 글을 보내면 명령으로 받습니다(깨우기마다 확인하므로 1분쯤 늦을 수 있습니다).",
+        notes=[
+            Note("연결됨 — 알림이 갑니다" if not why else "아직 연결 전: " + why, "", tone="ok" if not why else "warn"),
+            Note("붙이는 법",
+                 "① 텔레그램에서 **@BotFather** 에게 `/newbot` 을 보내 봇을 만들고 토큰을 받습니다. "
+                 "② 토큰을 서버 비밀 저장소에 `TELEGRAM_BOT_TOKEN` 으로 넣습니다(이 화면·채팅에 붙여 넣지 않습니다). "
+                 "③ 만든 봇에게 `/start` 를 보내고 **루틴 → 깨우기** 를 누르면 봇이 대화방 번호를 알려 줍니다. "
+                 "④ 그 번호를 아래에 적고 저장한 뒤 [시험 알림] 을 눌러 봅니다."),
+            Note("봇이 알아듣는 말", notify.HELP.replace("\n", " · ")),
+            Note("정해 둔 대화방 하나하고만 말합니다",
+                 "다른 사람이 봇에게 말을 걸어도 아무 일도 하지 않습니다. 승인은 텔레그램으로 받지 않습니다."),
+        ],
+        fields=[Field("telegram_chat", "대화방 번호", "text", default=s["telegram_chat"], placeholder="123456789"),
+                Field("test", "저장하고 시험 알림 보내기", "boolean", default=True)],
+        action="do:telegram", action_label="저장")
+
+
+def _pc_jobs_panel(store: Store) -> Panel:
+    rows, tones = [], []
+    for j in store.pc_jobs(None):
+        rows.append([str(j["id"]), j["title"], j["provider"], j["task"], j["created"] or "",
+                     PC_STATUS.get(j["status"], j["status"]), j["finished"] or "—"])
+        tones.append({"todo": "warn", "failed": "bad"}.get(j["status"], "ok"))
+    todo = [j for j in store.pc_jobs()]
+    return Panel(
+        key="pc_jobs", title=f"PC 에서 할 일 — 기다림 {len(todo)}건",
+        intro="서버가 부를 수 없는 계정(구독만 있는 계정)에 간 일입니다. 사장님 PC 의 Aside·확장 프로그램이 "
+              "가져가서 하고 결과를 돌려줍니다. 글·그림이면 돌아온 결과가 **승인함**으로 들어갑니다. "
+              "직접 하셨으면 아래에 결과를 붙여 넣으셔도 됩니다.",
+        table=Table(headers=["번호", "할 일", "쓸 계정", "업무", "넣은 때", "상태", "끝난 때"], rows=rows, tones=tones),
+        fields=[Field("job", "어느 것", "select",
+                      options=[f"{j['id']} — {j['title']}" for j in todo] or ["— 기다리는 일이 없습니다 —"]),
+                Field("what", "어떻게", "select", default="결과 넣기", options=["결과 넣기", "못 함"]),
+                Field("result", "결과 · 못 한 까닭", "textarea", rows=4)],
+        action="do:pc_job", action_label="처리")
 
 
 def _settings_panels(store: Store) -> list[Panel]:
@@ -631,7 +701,10 @@ def _settings_panels(store: Store) -> list[Panel]:
                        "무료 등급 AI 는 계속 돕니다. 0 이면 한도가 없습니다."),
             Field("ai_label", "모든 결과에 «AI 생성» 표시", "boolean", default=s["ai_label"] != "0",
                   help="인공지능기본법(2026.1.22 시행) 표시 의무 때문에 기본으로 켜 둡니다."),
-            Field("notify", "알림 받을 곳", "text", default=s["notify"], placeholder="텔레그램 (7단계에서 연결)"),
+            Field("publish_per_day", "하루 발행 편수 (PC 문이 하루에 내주는 글 수)", "number",
+                  default=int(s["publish_per_day"] or 0),
+                  help="Aside·확장 프로그램이 가져갈 수 있는 글 수입니다. 한꺼번에 많이 올리면 블로그 계정이 위험합니다. "
+                       "0 이면 PC 문으로 글을 내주지 않습니다."),
         ],
         action="do:settings", action_label="저장")]
     count = store.example_count()
@@ -684,7 +757,8 @@ def console(program, ctx) -> Console:
             + _body_panels(store.approvals("draft"), "wait")),
         Tab(key="queue", label="발행 대기", icon="📤", group="일하는 자리",
             intro="승인된 것만 모입니다. **올리는 것은 사람(또는 사장님 PC)의 일**입니다.",
-            panels=[_queue_panel(store)] + _body_panels(store.publish_queue(), "queue")),
+            panels=[_queue_panel(store)] + _body_panels(store.publish_queue(), "queue")
+            + [_pc_jobs_panel(store)]),
         Tab(key="runs", label="실행 기록", icon="📜", group="일하는 자리",
             intro="언제·어느 AI 가·얼마를 써서·어떻게 끝났는지.",
             panels=[with_examples(_runs_panel(store)), _cost_panel(store)] + _result_panels(store)),
@@ -695,7 +769,7 @@ def console(program, ctx) -> Console:
                     _provider_toggle_panel(store)], admin_only=True),
         Tab(key="links", label="Claude·Duet·Aside", icon="🔌", group="연결",
             intro="명령이 들어오는 문과, PC 로 일을 넘기는 길입니다.",
-            panels=_links_panels(), admin_only=True),
+            panels=_links_panels(store), admin_only=True),
         Tab(key="settings", label="설정·예산", icon="💰", group="관리",
             panels=_settings_panels(store) + [_cost_panel(store)], admin_only=True),
         Tab(key="stages", label="제작 현황", icon="🧱", group="관리",
@@ -865,7 +939,27 @@ def _handle(store: Store, action: str, form: dict) -> str:
                          kwargs={"source": "화면"}, daemon=True).start()
         return f"saved=«{routine['name']}» 을 돌리기 시작했습니다 · 끝나면 실행 기록에 나옵니다"
 
+    if action == "telegram":
+        chat = str(form.get("telegram_chat") or "").strip()
+        if chat and not chat.lstrip("-").isdigit():
+            raise StoreError("대화방 번호는 숫자입니다. 봇에게 /start 를 보내고 [깨우기] 를 누르면 알려 줍니다")
+        store.set_setting("telegram_chat", chat)
+        if not _on(form.get("test")):
+            return "saved=저장했습니다"
+        why = notify.ready(store)
+        if why:
+            return "error=저장은 했습니다. 다만 " + why
+        if notify.send(store, "AI 루틴 대시보드와 연결됐습니다. /도움 을 보내 보세요."):
+            return "saved=저장했고 시험 알림을 보냈습니다. 텔레그램을 확인해 주세요"
+        return "error=저장은 했지만 알림을 보내지 못했습니다. 토큰과 대화방 번호를 다시 봐 주세요"
+
+    if action == "pc_job":
+        ok = str(form.get("what") or "") != "못 함"
+        out = runner.pc_done(store, _pick_id(form.get("job")), str(form.get("result") or ""), ok=ok)
+        return "saved=" + out["message"]
+
     if action == "tick":
+        notify.poll(store)
         done = runner.tick(store)
         if not done:
             return "saved=지금 돌 차례인 루틴이 없습니다"
@@ -939,7 +1033,10 @@ def _handle(store: Store, action: str, form: dict) -> str:
             raise StoreError("월 예산 한도는 0 이상이어야 합니다")
         store.set_setting("monthly_budget_won", str(budget))
         store.set_setting("ai_label", "1" if _on(form.get("ai_label")) else "0")
-        store.set_setting("notify", str(form.get("notify") or "").strip())
+        per_day = _int(form, "publish_per_day", "하루 발행 편수")
+        if not 0 <= per_day <= 20:
+            raise StoreError("하루 발행 편수는 0~20 사이로 적어 주세요")
+        store.set_setting("publish_per_day", str(per_day))
         return "saved=1"
 
     if action == "clear_examples":

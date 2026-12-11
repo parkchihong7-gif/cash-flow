@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from . import engines, web
+from . import engines, notify, web
 from .store import Store, StoreError, cost_of
 from .tasks import ALWAYS_REVIEW, STEP_ALIAS, WATCH
 
@@ -74,8 +74,11 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
     for provider in queue:
         name = provider["name"]
         if provider["connect"] == "pc":
+            # 서버가 못 부르는 계정이다. 할 일로 적어 두면 사장님 PC 의 Aside·확장 프로그램이 가져간다.
+            job = store.add_pc_job(text.splitlines()[0][:120], f"{system_prompt(provider, task)}\n\n{text[:20000]}",
+                                   task=task, provider=name)
             return {"status": "pc", "provider": name, "result": "",
-                    "note": "; ".join(skipped + [f"{name}: PC 에서 할 일로 남김"]),
+                    "note": "; ".join(skipped + [f"{name}: PC 할 일 {job}번으로 남김"]),
                     "tokens_in": 0, "tokens_out": 0, "cost": 0}
         limit = provider["daily_limit"]
         if limit and store.calls_today(name) >= limit:
@@ -157,6 +160,31 @@ def run_command(store: Store, text: str, task: str, chosen: str = "", *, source:
     return {"status": "ok", "provider": name, "run_id": run_id,
             "message": f"{name} 이 {seconds:.0f}초에 끝냈습니다 · {where}"
                        + (f" · 건너뛴 곳: {note}" if note else "")}
+
+
+def pc_done(store: Store, job_id: int, result: str = "", *, ok: bool = True) -> dict:
+    """PC 쪽(Aside·확장 프로그램)이 할 일을 끝내고 돌려준 결과를 받는다.
+
+    글·그림·영상이면 **승인함으로** 들어간다. PC 에서 만들었어도 사람 확인은 건너뛰지 않는다.
+    """
+    result = (result or "").strip()
+    if ok and not result:
+        raise StoreError("결과가 비어 있습니다. 한 줄이라도 적어 주세요")
+    job = store.finish_pc_job(job_id, ok=ok, result=result)
+    if not ok:
+        store.add_run(job["title"], routine_id=job["routine_id"], source="PC", provider=job["provider"],
+                      status="failed", note=result or "PC 에서 하지 못함")
+        notify.send(store, f"⚠ PC 할 일 {job_id}번을 하지 못했습니다 — {result[:200] or '까닭 없음'}")
+        return {"status": "failed", "message": f"PC 할 일 {job_id}번을 «못 함» 으로 적었습니다"}
+    marked = _marked(store, result)
+    store.add_run(job["title"], routine_id=job["routine_id"], source="PC", provider=job["provider"],
+                  status="ok", result=marked)
+    if job["task"] in ALWAYS_REVIEW:
+        store.add_approval(job["title"][:60], marked, routine_id=job["routine_id"], provider=job["provider"],
+                           task=job["task"])
+        notify.send(store, f"✅ PC 할 일 {job_id}번이 끝나 승인함에 들어왔습니다 — {job['title'][:80]}")
+        return {"status": "ok", "message": f"PC 할 일 {job_id}번을 받았습니다 · 승인함에 넣었습니다"}
+    return {"status": "ok", "message": f"PC 할 일 {job_id}번을 받았습니다 · 실행 기록에 남겼습니다"}
 
 
 # ════════════════════════════════════════════════ 웹 명령
@@ -338,7 +366,23 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
         message = f"«{routine['name']}» — PC 에서 할 단계가 있어 «PC 할 일» 로 남겼습니다"
     else:
         message = f"«{routine['name']}» 실패 — " + "; ".join(notes)
+    if not quiet and source != "화면":        # 화면에서 누른 것은 사장님이 보고 계신다
+        notify.send(store, {"ok": "✅ ", "pc": "🖥 "}.get(status, "⚠ ") + message)
+    _tell_budget(store)
     return {"status": status, "run_id": run_id, "message": message}
+
+
+def _tell_budget(store: Store) -> None:
+    """월 예산에 닿았으면 한 달에 한 번만 알린다."""
+    budget, month = store.budget(), schedule_month()
+    if budget and store.spent_month() >= budget and store.settings().get("budget_told") != month:
+        store.set_setting("budget_told", month)
+        notify.send(store, f"💰 이번 달 예산 {budget:,}원에 닿았습니다. 유료 AI 는 멈추고 무료 등급만 돕니다.")
+
+
+def schedule_month() -> str:
+    from . import schedule
+    return schedule.now().strftime("%Y-%m")
 
 
 def redo(store: Store, approval_id: int, feedback: str, *, by: str = "", transport=None,

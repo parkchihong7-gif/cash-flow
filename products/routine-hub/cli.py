@@ -8,6 +8,8 @@
     python cli.py run 3            3번 루틴을 지금 한 번 돌립니다
     python cli.py mcp              Claude 연결 문 — 내 PC 의 Claude 앱·Claude Code 용 (stdio)
     python cli.py mcp --http       Claude 연결 문 — 웹 주소로 (ROUTINE_HUB_MCP_TOKEN 필요)
+    python cli.py serve            웹 문 둘을 함께 — Claude 연결 문 + PC 문(Aside·확장 프로그램)
+                                   열쇠(ROUTINE_HUB_MCP_TOKEN · ROUTINE_HUB_HOOK_TOKEN)가 든 문만 열립니다
 
 """
 
@@ -21,7 +23,7 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
-from routine_hub import door, runner         # noqa: E402
+from routine_hub import door, notify, runner  # noqa: E402
 from routine_hub.seed import seed            # noqa: E402
 from routine_hub.stages import STAGES, summary  # noqa: E402
 from routine_hub.store import CADENCE, Store, StoreError  # noqa: E402
@@ -75,6 +77,7 @@ def cmd_tick(args) -> int:
     store = Store()
     while True:
         done = runner.tick(store)
+        notify.poll(store)                       # 텔레그램으로 온 말이 있으면 답한다(토큰이 없으면 아무 일도 안 함)
         for item in done:
             print(item["message"], flush=True)
         if not args.loop:
@@ -97,10 +100,12 @@ def cmd_run(args) -> int:
 def cmd_mcp(args) -> int:
     import os
     store = Store()
-    if not args.http:
+    both = getattr(args, "both", False)
+    if not args.http and not both:
         return door.serve_stdio(store)           # 이 길에서는 화면에 아무것도 찍지 않는다(글줄이 곧 규격)
     try:
-        return door.serve_http(store, os.environ.get("ROUTINE_HUB_MCP_TOKEN", ""), args.host, args.port)
+        return door.serve_http(store, os.environ.get("ROUTINE_HUB_MCP_TOKEN", ""), args.host, args.port,
+                               os.environ.get("ROUTINE_HUB_HOOK_TOKEN", "") if both else "")
     except door.DoorError as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -124,6 +129,10 @@ def main(argv: list[str] | None = None) -> int:
     mcp.add_argument("--host", default="127.0.0.1")
     mcp.add_argument("--port", type=int, default=8765)
     mcp.set_defaults(func=cmd_mcp)
+    serve = sub.add_parser("serve", help="웹 문 둘(Claude 연결 문 + PC 문)을 함께 엽니다")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8765)
+    serve.set_defaults(func=cmd_mcp, http=True, both=True)
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()

@@ -59,6 +59,10 @@ CREATE TABLE IF NOT EXISTS slots(routine_id INTEGER, slot TEXT, PRIMARY KEY(rout
 CREATE TABLE IF NOT EXISTS pages(
   url TEXT PRIMARY KEY, title TEXT DEFAULT '', digest TEXT DEFAULT '', body TEXT DEFAULT '',
   first_seen TEXT, checked TEXT, changed TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS pc_jobs(
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT DEFAULT '', task TEXT DEFAULT '',
+  provider TEXT DEFAULT '', routine_id INTEGER, status TEXT DEFAULT 'todo', result TEXT DEFAULT '',
+  created TEXT, finished TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS costs(name TEXT, month TEXT, won REAL DEFAULT 0, PRIMARY KEY(name, month));
 """
 
@@ -83,10 +87,14 @@ MIGRATIONS = [
     ("approvals", "task", "TEXT DEFAULT ''"),
     ("approvals", "prompt", "TEXT DEFAULT ''"),
     ("approvals", "parent", "INTEGER DEFAULT 0"),    # 고쳐서 다시 만든 것이면 앞엣것 번호
+    ("approvals", "published_url", "TEXT DEFAULT ''"),
 ]
 API_KINDS = ("anthropic", "gemini", "openai")
 
-DEFAULT_SETTINGS = {"monthly_budget_won": "50000", "ai_label": "1", "notify": "", "last_tick": ""}
+DEFAULT_SETTINGS = {"monthly_budget_won": "50000", "ai_label": "1", "notify": "", "last_tick": "",
+                    # 7단계 — 텔레그램 대화방 번호(비밀 아님. 봇 토큰은 환경변수에만), 읽은 데까지, 하루 발행 편수
+                    "telegram_chat": "", "telegram_offset": "0", "publish_per_day": "3", "budget_told": ""}
+PC_STATUS = {"todo": "기다림", "done": "끝남", "failed": "못 함"}
 
 
 class StoreError(ValueError):
@@ -466,15 +474,55 @@ class Store:
             raise StoreError("승인 기다리는 것만 고쳐서 다시 만들 수 있습니다")
 
     def publish_queue(self) -> list[dict]:
-        """발행 대기 — 사람이 승인한 것만. Aside·확장 프로그램이 읽어 갈 목록(7단계)."""
+        """발행 대기 — 사람이 승인한 것만. Aside·확장 프로그램이 읽어 가는 목록."""
         return self.approvals("approved")
 
-    def mark_published(self, approval_id: int) -> None:
+    def published_today(self) -> int:
+        today = schedule.now().strftime("%Y-%m-%d")
+        return self._rows("SELECT COUNT(*) AS n FROM approvals WHERE status='published' AND decided LIKE ?",
+                          today + "%")[0]["n"]
+
+    def publish_left_today(self) -> int:
+        """오늘 더 올려도 되는 편수. 0 이면 PC 쪽에 더 내주지 않는다(계정 보호)."""
+        try:
+            per_day = max(0, int(self.settings()["publish_per_day"] or 0))
+        except ValueError:
+            per_day = 3
+        return max(0, per_day - self.published_today())
+
+    def mark_published(self, approval_id: int, url: str = "") -> None:
+        url = (url or "").strip()[:500]
+        if url and not url.startswith(("https://", "http://")):
+            raise StoreError("올린 글 주소는 https:// 로 시작해야 합니다")
         with self._db() as db:
-            done = db.execute("UPDATE approvals SET status='published', decided=? "
-                              "WHERE id=? AND status='approved'", (_now(), approval_id)).rowcount
+            done = db.execute("UPDATE approvals SET status='published', decided=?, published_url=? "
+                              "WHERE id=? AND status='approved'", (_now(), url, approval_id)).rowcount
         if not done:
             raise StoreError("발행 대기에 있는 것만 «발행함» 으로 바꿀 수 있습니다")
+
+    # ───────────────────────────────────────────── PC 에서 할 일
+    def add_pc_job(self, title: str, body: str, *, task: str = "", provider: str = "",
+                   routine_id: int | None = None) -> int:
+        with self._db() as db:
+            return db.execute(
+                "INSERT INTO pc_jobs(title,body,task,provider,routine_id,created) VALUES(?,?,?,?,?,?)",
+                ((title or "PC 할 일").strip()[:200], body, task, provider, routine_id, _now())).lastrowid
+
+    def pc_jobs(self, status: str | None = "todo") -> list[dict]:
+        if status:
+            return self._rows("SELECT * FROM pc_jobs WHERE status=? ORDER BY id", status)
+        return self._rows("SELECT * FROM pc_jobs ORDER BY id DESC LIMIT 50")
+
+    def finish_pc_job(self, job_id: int, *, ok: bool, result: str = "") -> dict:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM pc_jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                raise StoreError("그 번호의 PC 할 일이 없습니다")
+            if row["status"] != "todo":
+                raise StoreError("이미 끝난 PC 할 일입니다")
+            db.execute("UPDATE pc_jobs SET status=?, result=?, finished=? WHERE id=?",
+                       ("done" if ok else "failed", result[:60000], _now(), job_id))
+            return dict(row)
 
     # ───────────────────────────────────────────── 설정·예시
     def settings(self) -> dict[str, str]:
@@ -512,6 +560,7 @@ class Store:
             "routines_on": sum(1 for r in routines if r["enabled"]),
             "waiting": len(self.approvals("draft")),
             "queue": len(self.publish_queue()),
+            "pc": len(self.pc_jobs()),
             "failed": sum(1 for r in self.runs(200) if r["status"] == "failed"),
             "spent": self.spent_month(),
             "budget": self.budget(),

@@ -1132,3 +1132,265 @@ def test_화면이_문을_안내한다(program):
 
 def test_6단계가_끝났다고_적혀_있다():
     assert STAGES[6].state == DONE
+
+
+# ═════════════════════════════════════════════ 7단계 — PC 문(Aside·확장)·주소 호출·텔레그램
+from routine_hub import hook, notify  # noqa: E402
+
+BOT = "000000:test-bot-token-not-real"
+
+
+class Phone:
+    """가짜 텔레그램. 받은 말(updates)을 내주고, 보낸 말(sent)을 적어 둔다."""
+
+    def __init__(self, updates=None):
+        self.updates = list(updates or [])
+        self.sent: list[tuple[str, str]] = []
+        self.urls: list[str] = []
+
+    def __call__(self, method, url, headers, body):
+        self.urls.append(url)
+        data = json.loads(body)
+        if url.endswith("/getUpdates"):
+            fresh = [u for u in self.updates if u["update_id"] >= data["offset"]]
+            return 200, json.dumps({"ok": True, "result": fresh})
+        self.sent.append((str(data["chat_id"]), data["text"]))
+        return 200, json.dumps({"ok": True, "result": {}})
+
+
+def _said(n, chat, text):
+    return {"update_id": n, "message": {"chat": {"id": chat}, "text": text}}
+
+
+@pytest.fixture
+def bot(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT)
+
+
+@pytest.fixture
+def desk(team):
+    """구독 계정(PC 에서 실행)이 번역과 이미지를 맡는 팀."""
+    grok = next(p for p in team.providers() if p["name"] == "Grok")
+    team.toggle_provider(grok["id"])
+    team.add_provider("ChatGPT 구독", connect="pc", tasks="번역, 이미지", instructions="존댓말로")
+    return team
+
+
+def test_PC_계정에_간_일은_할_일로_쌓이고_결과가_돌아온다(desk):
+    out = runner.run_command(desk, "이 문장을 영어로", "번역", transport=Fake())
+    assert out["status"] == "pc"
+    job = desk.pc_jobs()[0]
+    assert job["provider"] == "ChatGPT 구독" and "이 문장을 영어로" in job["body"] and "존댓말로" in job["body"]
+    assert runner.pc_done(desk, job["id"], "This sentence.")["status"] == "ok"
+    assert desk.pc_jobs() == [] and desk.counts()["pc"] == 0
+    run = desk.runs()[0]
+    assert run["source"] == "PC" and "This sentence." in run["result"] and runner.AI_MARK in run["result"]
+    with pytest.raises(StoreError):
+        runner.pc_done(desk, job["id"], "또")                 # 두 번 받지 않는다
+
+
+def test_PC_에서_만든_그림도_승인함을_거친다(desk):
+    runner.run_command(desk, "표지 그림", "이미지", transport=Fake())
+    job = desk.pc_jobs()[0]
+    with pytest.raises(StoreError):
+        runner.pc_done(desk, job["id"], "")                   # 빈 결과는 받지 않는다
+    runner.pc_done(desk, job["id"], "그림 주소: https://img.example/1.png")
+    assert len(desk.approvals("draft")) == 1 and desk.publish_queue() == []
+
+
+def test_PC_가_못_했다고_하면_실패로_남는다(desk):
+    runner.run_command(desk, "이 문장을 영어로", "번역", transport=Fake())
+    job = desk.pc_jobs()[0]
+    assert runner.pc_done(desk, job["id"], "로그인이 풀림", ok=False)["status"] == "failed"
+    assert desk.runs()[0]["status"] == "failed" and "로그인이 풀림" in desk.runs()[0]["note"]
+
+
+def _approved(store, n=1, by="홍길동"):
+    ids = []
+    for k in range(n):
+        ids.append(store.add_approval(f"글 {k}", f"본문 {k} <b>굵게</b>"))
+        store.decide(ids[-1], approve=True, by=by)
+    return ids
+
+
+def test_PC_문은_승인한_글만_하루_편수까지만_내준다(team):
+    team.add_approval("아직 안 본 글", "비밀 초안")
+    _approved(team, 5)
+    data = hook.queue(team)
+    assert len(data["publish"]) == 3 and data["publish_held"] == 2      # 기본 하루 3편
+    assert all("비밀 초안" not in a["body"] for a in data["publish"])
+    status, kind, page = hook.handle(team, "GET", "queue", base="/hook/k")
+    assert status == 200 and "html" in kind and "비밀 초안" not in page
+    assert "&lt;b&gt;굵게&lt;/b&gt;" in page and "<b>굵게</b>" not in page    # 본문은 글자 그대로
+    first = data["publish"][0]["id"]
+    assert hook.handle(team, "POST", "published", {"id": str(first), "url": "https://blog.example/1"})[0] == 200
+    assert team.approval(first)["published_url"] == "https://blog.example/1"
+    assert hook.queue(team)["publish_left_today"] == 2 and len(hook.queue(team)["publish"]) == 2
+    team.set_setting("publish_per_day", "1")
+    assert hook.queue(team)["publish"] == []                              # 오늘 몫을 다 썼다
+    assert json.loads(hook.handle(team, "GET", "queue.json")[2])["publish_held"] == 4
+
+
+def test_PC_문으로_못_하는_것과_틀린_요청(team):
+    waiting = team.add_approval("아직 안 본 글", "초안")
+    assert hook.handle(team, "POST", "published", {"id": str(waiting)})[0] == 400      # 승인 안 한 글
+    assert team.approval(waiting)["status"] == "draft"
+    for what in ("decide", "approve", "delete", "settings", "provider_add"):
+        assert hook.handle(team, "POST", what, {"id": str(waiting)})[0] == 404
+    assert hook.handle(team, "POST", "published", {"id": "셋"})[0] == 400
+    ok = _approved(team)[0]
+    assert hook.handle(team, "POST", "published", {"id": str(ok), "url": "javascript:alert(1)"})[0] == 400
+    assert hook.handle(team, "POST", "pc_done", {"id": "99", "result": "x"})[0] == 400
+    assert hook.handle(team, "GET", "published")[0] == 404
+    with pytest.raises(StoreError):
+        hook.read_body(b"[1,2]", "application/json")
+    assert hook.read_body("id=3&url=https%3A%2F%2Fa.example".encode(), "application/x-www-form-urlencoded") == \
+        {"id": "3", "url": "https://a.example"}
+
+
+def test_주소_호출로_명령과_루틴을_돌린다(morning):
+    store, rid = morning
+    fake = Fake()
+    status, _, text = hook.handle(store, "POST", "command", {"text": "오늘 날짜", "task": "단순 정보 확인"}, transport=fake)
+    assert status == 200 and "제미나이 답" in text and store.runs()[0]["source"] == "주소 호출"
+    assert hook.handle(store, "POST", "command", {"text": "x", "task": "없는 일"})[0] == 400
+    status, _, text = hook.handle(store, "POST", "run", {"id": str(rid)}, transport=fake)
+    assert status == 200 and "승인함" in text and store.publish_queue() == []
+
+
+def test_웹_문_둘은_열쇠가_다르고_서로_못_쓴다(desk):
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    claude_key, pc_key = "c" * 32, "p" * 32
+    with pytest.raises(door.DoorError):
+        door.make_http_handler(desk.path, claude_key, claude_key)
+    with pytest.raises(door.DoorError):
+        door.make_http_handler(desk.path, "", "")
+    _approved(desk)
+    runner.run_command(desk, "이 문장을 영어로", "번역", transport=Fake())
+    server = ThreadingHTTPServer(("127.0.0.1", 0), door.make_http_handler(desk.path, claude_key, pc_key))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def ask(path, data=None, kind="application/x-www-form-urlencoded"):
+        req = urllib.request.Request(base + path, data=data, method="POST" if data is not None else "GET",
+                                     headers={"Content-Type": kind} if data is not None else {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode()
+
+    try:
+        status, page = ask(f"/hook/{pc_key}/queue")
+        assert status == 200 and "글 0" in page and "이 문장을 영어로" in page
+        assert ask(f"/hook/{claude_key}/queue")[0] == 404           # Claude 열쇠로 PC 문은 안 열린다
+        assert ask(f"/hook/{'x' * 32}/queue")[0] == 404 and ask("/hook/queue")[0] == 404
+        rpc = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+        assert ask(f"/mcp/{pc_key}", rpc, "application/json")[0] == 404     # PC 열쇠로 Claude 문은 안 열린다
+        assert ask(f"/mcp/{claude_key}", rpc, "application/json")[0] == 200
+        job = desk.pc_jobs()[0]["id"]
+        status, page = ask(f"/hook/{pc_key}/pc_done", f"id={job}&result=This+sentence.".encode())
+        assert status == 200 and "남은 할 일 보기" in page and desk.pc_jobs() == []
+        status, text = ask(f"/hook/{pc_key}/published", json.dumps({"id": 999}).encode(), "application/json")
+        assert status == 400
+    finally:
+        server.shutdown()
+    # Claude 연결 문만 열면 PC 문은 없다
+    only = door.make_http_handler(desk.path, claude_key)
+    assert only is not None
+
+
+def test_텔레그램으로_알린다(morning, bot):
+    store, rid = morning
+    phone = Phone()
+    assert notify.send(store, "안녕", phone) is False             # 대화방을 안 정했으면 보내지 않는다
+    store.set_setting("telegram_chat", "777")
+    assert notify.ready(store) == "" and notify.send(store, "안녕", phone) is True
+    assert phone.sent == [("777", "안녕")]
+    assert notify.send(store, "x", lambda *a: (500, "")) is False      # 실패해도 조용히
+    assert notify.send(store, "x", lambda *a: 1 / 0) is False
+
+
+def test_루틴이_끝나면_알리고_화면에서_누른_것은_알리지_않는다(morning, bot, monkeypatch):
+    store, rid = morning
+    store.set_setting("telegram_chat", "777")
+    phone = Phone()
+    monkeypatch.setattr(notify, "_http", phone)
+    runner.run_routine(store, rid, source="화면", transport=Fake())
+    assert phone.sent == []
+    runner.run_routine(store, rid, transport=Fake())
+    assert len(phone.sent) == 1 and "승인함" in phone.sent[0][1]
+    runner.run_routine(store, rid, transport=Fake({"generateContent": (500, "{}"), "/v1/messages": (500, "{}")}))
+    assert phone.sent[-1][1].startswith("⚠")
+    assert all(BOT not in text for _, text in phone.sent)
+
+
+def test_예산에_닿으면_한_달에_한_번만_알린다(morning, bot, monkeypatch):
+    store, rid = morning
+    store.set_setting("telegram_chat", "777")
+    store.set_setting("monthly_budget_won", "1")
+    store.add_cost("Claude", 5)
+    phone = Phone()
+    monkeypatch.setattr(notify, "_http", phone)
+    runner.run_routine(store, rid, transport=Fake())
+    runner.run_routine(store, rid, transport=Fake())
+    assert sum("예산" in text and text.startswith("💰") for _, text in phone.sent) == 1
+
+
+def test_텔레그램_명령은_정해_둔_대화방_것만_듣는다(morning, bot):
+    store, rid = morning
+    phone = Phone([_said(1, 999, "/start")])
+    assert notify.poll(store, phone) == 0                         # 주인이 없을 때: 번호만 알려 준다
+    assert phone.sent == [("999", phone.sent[0][1])] and "999" in phone.sent[0][1]
+    store.set_setting("telegram_chat", "777")
+    fake = Fake()
+    phone = Phone([_said(2, 999, f"/돌려 {rid}"), _said(3, 777, "/상태"), _said(4, 777, f"/꺼 {rid}"),
+                   _said(5, 777, "오늘 날짜 알려 줘"), _said(6, 777, "/없는말"), _said(7, 777, "/돌려")])
+    assert notify.poll(store, phone, ai_transport=fake) == 5
+    assert all(chat == "777" for chat, _ in phone.sent)           # 모르는 사람에게는 답도 안 한다
+    texts = [t for _, t in phone.sent]
+    assert "등록된 AI" in texts[0] and "껐습니다" in texts[1] and "제미나이 답" in texts[2]
+    assert "모르는 말" in texts[3] and "번호를 함께" in texts[4]
+    assert store.routine(rid)["enabled"] == 0 and store.runs()[0]["source"] == "텔레그램"
+    assert [r for r in store.runs() if r["routine_id"] == rid] == []      # 남이 보낸 «돌려» 는 돌지 않았다
+    assert notify.poll(store, phone, ai_transport=fake) == 0      # 같은 말을 두 번 하지 않는다
+    assert all(BOT in url for url in phone.urls) and BOT not in json.dumps(store.settings())
+
+
+def test_토큰이_없으면_아무_것도_부르지_않는다(store, monkeypatch):
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    phone = Phone([_said(1, 777, "/상태")])
+    store.set_setting("telegram_chat", "777")
+    assert notify.poll(store, phone) == 0 and notify.send(store, "x", phone) is False and phone.urls == []
+    assert "TELEGRAM_BOT_TOKEN" in notify.ready(store)
+
+
+def test_화면에서_PC_할_일과_텔레그램을_다룬다(program, monkeypatch, bot):
+    phone = Phone()
+    monkeypatch.setattr(notify, "_http", phone)
+    monkeypatch.setattr(engines, "_http", Fake())
+    handle = load_handler(program)
+    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
+    assert go("telegram", telegram_chat="글자", test="on").startswith("error=")
+    assert go("telegram", telegram_chat="777", test="on").startswith("saved=") and phone.sent[0][0] == "777"
+    assert go("command", text="이 문장을 영어로", task="번역", provider="알아서 (담당표대로)").startswith("saved=")
+    con = _console(program)
+    jobs = next(p for t in con.tabs if t.key == "queue" for p in t.panels if p.key == "pc_jobs")
+    assert jobs.table.rows[0][5] == "기다림"
+    job = jobs.table.rows[0][0]
+    assert go("pc_job", job=f"{job} — x", what="결과 넣기", result="").startswith("error=")
+    assert go("pc_job", job=f"{job} — x", what="결과 넣기", result="This.").startswith("saved=")
+    assert go("settings", monthly_budget_won="1000", ai_label="on", publish_per_day="99").startswith("error=")
+    assert go("settings", monthly_budget_won="1000", ai_label="on", publish_per_day="2").startswith("saved=")
+    links = next(t for t in _console(program).tabs if t.key == "links")
+    aside = next(p for p in links.panels if p.key == "link_aside")
+    assert any("남은 편수 2편" in n.title for n in aside.notes)
+    assert all("에서 연결됩니다" not in n.title for p in links.panels for n in p.notes)
+
+
+def test_7단계가_끝났다고_적혀_있다():
+    assert STAGES[7].state == DONE

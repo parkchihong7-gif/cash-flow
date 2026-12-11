@@ -338,12 +338,24 @@ def check_token(token: str) -> str:
     return token
 
 
-def make_http_handler(store_path, token: str):
-    """웹으로 여는 문. 주소 `/mcp/<열쇠>` 나 `Authorization: Bearer <열쇠>` 가 맞아야 듣는다."""
+def make_http_handler(store_path, token: str = "", hook_token: str = ""):
+    """웹으로 여는 문 둘.
+
+    * Claude 연결 문 — `/mcp/<열쇠>` 나 `Authorization: Bearer <열쇠>`
+    * PC 문(Aside·확장 프로그램) — `/hook/<다른 열쇠>/…`
+
+    열쇠가 든 문만 열린다. 둘은 **다른 열쇠**여야 한다 — PC 문 열쇠로 루틴을 만들 수 없게.
+    """
     import hmac
+    import html as _html
     from http.server import BaseHTTPRequestHandler
 
-    token = check_token(token)
+    from . import hook
+
+    token = check_token(token) if token or not hook_token else ""
+    hook_token = check_token(hook_token) if hook_token else ""
+    if token and hook_token and token == hook_token:
+        raise DoorError("Claude 연결 문과 PC 문의 열쇠는 서로 달라야 합니다")
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "routine-hub"
@@ -352,31 +364,69 @@ def make_http_handler(store_path, token: str):
             pass
 
         def _allowed(self) -> bool:
+            if not token:
+                return False
             path = self.path.split("?")[0].rstrip("/")
             given = path.removeprefix("/mcp/") if path.startswith("/mcp/") else ""
             bearer = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
             return any(g and hmac.compare_digest(g.encode(), token.encode()) for g in (given, bearer)) \
                 and (path == "/mcp" or path.startswith("/mcp/"))
 
-        def _send(self, status: int, body: str = "") -> None:
+        def _hook(self) -> str | None:
+            """PC 문이면 열쇠 뒤의 낱말(queue, published …). 아니거나 열쇠가 틀리면 None."""
+            parts = self.path.split("?")[0].strip("/").split("/")
+            if not hook_token or len(parts) != 3 or parts[0] != "hook":
+                return None
+            return parts[2] if hmac.compare_digest(parts[1].encode(), hook_token.encode()) else None
+
+        def _send(self, status: int, body: str = "", kind: str = "application/json; charset=utf-8") -> None:
             data = body.encode("utf-8")
             self.send_response(status)
             if data:
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")     # 주소에 열쇠가 있어 밖으로 새지 않게
             self.end_headers()
             self.wfile.write(data)
 
-        def do_POST(self):
-            if not self._allowed():
-                return self._send(404)             # 문이 있는지조차 알려 주지 않는다
+        def _read(self) -> bytes | None:
             length = int(self.headers.get("Content-Length") or 0)
             if length > 1_000_000:
-                return self._send(413)
-            answer = handle_text(Store(store_path), self.rfile.read(length).decode("utf-8", "replace"))
+                self._send(413)
+                return None
+            return self.rfile.read(length)
+
+        def do_POST(self):
+            what = self._hook()
+            if what is not None:
+                raw = self._read()
+                if raw is None:
+                    return None
+                kind = self.headers.get("Content-Type", "")
+                try:
+                    data = hook.read_body(raw, kind)
+                except StoreError as exc:
+                    return self._send(400, str(exc), "text/plain; charset=utf-8")
+                status, out_kind, body = hook.handle(Store(store_path), "POST", what, data)
+                if status == 200 and "json" not in kind:           # 폼으로 온 것(사람·브라우저 AI)은 쪽지로 돌려보낸다
+                    page = (f"<!doctype html><meta charset=utf-8><p>{_html.escape(body.splitlines()[0])}</p>"
+                            f"<p><a href='/hook/{hook_token}/queue'>남은 할 일 보기</a></p>")
+                    return self._send(200, page, "text/html; charset=utf-8")
+                return self._send(status, body, out_kind)
+            if not self._allowed():
+                return self._send(404)             # 문이 있는지조차 알려 주지 않는다
+            raw = self._read()
+            if raw is None:
+                return None
+            answer = handle_text(Store(store_path), raw.decode("utf-8", "replace"))
             return self._send(200, answer) if answer is not None else self._send(202)
 
         def do_GET(self):
+            what = self._hook()
+            if what is not None:
+                status, kind, body = hook.handle(Store(store_path), "GET", what, base=f"/hook/{hook_token}")
+                return self._send(status, body, kind)
             self._send(405 if self._allowed() else 404)
 
         do_DELETE = do_GET
@@ -384,10 +434,13 @@ def make_http_handler(store_path, token: str):
     return Handler
 
 
-def serve_http(store: Store, token: str, host: str = "127.0.0.1", port: int = 8765) -> int:
+def serve_http(store: Store, token: str, host: str = "127.0.0.1", port: int = 8765, hook_token: str = "") -> int:
     from http.server import ThreadingHTTPServer
-    server = ThreadingHTTPServer((host, port), make_http_handler(store.path, token))
-    print(f"Claude 연결 문이 열렸습니다 — http://{host}:{port}/mcp/<열쇠>", flush=True)
+    server = ThreadingHTTPServer((host, port), make_http_handler(store.path, token, hook_token))
+    if token:
+        print(f"Claude 연결 문이 열렸습니다 — http://{host}:{port}/mcp/<열쇠>", flush=True)
+    if hook_token:
+        print(f"PC 문이 열렸습니다 — http://{host}:{port}/hook/<열쇠>/queue", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
