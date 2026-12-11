@@ -575,3 +575,149 @@ def test_명령줄_깨우기(tmp_path, monkeypatch, capsys):
     cli = load_product_cli("routine-hub")
     assert cli.main(["tick"]) == 0
     assert "돌 차례" in capsys.readouterr().out
+
+
+# ═════════════════════════════════════════════ 4단계 — 쓴 돈·예산 한도·승인함 본문·고쳐서 다시
+from routine_hub.store import cost_of, needs_price  # noqa: E402
+
+
+def _priced(store, name, **prices):
+    pid = next(p["id"] for p in store.providers() if p["name"] == name)
+    store.update_provider(pid, **prices)
+    return pid
+
+
+def test_쓴_돈은_토큰_곱하기_적어_둔_단가(team):
+    _priced(team, "Claude", won_in=1_000_000, won_out=2_000_000)      # 토큰 1개에 1원·2원
+    runner.run_command(team, "한 줄", "글쓰기", transport=Fake())       # 가짜 Claude: 입력 5 · 출력 2
+    assert team.runs()[0]["cost_won"] == 9
+    assert team.spent_month("Claude") == 9 and team.spent_month() == 9
+    assert team.counts()["spent"] == 9
+
+
+def test_단가를_안_적으면_0원이고_화면이_알린다(team, program):
+    runner.run_command(team, "한 줄", "글쓰기", transport=Fake())
+    assert team.spent_month() == 0
+    claude = next(p for p in team.providers() if p["name"] == "Claude")
+    assert needs_price(claude) and cost_of(claude, 1000, 1000) == 0
+    con = _console(program)                                          # 예시 AI 는 유료인데 단가가 비어 있다
+    costs = next(p for t in con.tabs if t.key == "runs" for p in t.panels if p.key == "costs")
+    assert any("단가를 안 적은" in n.title for n in costs.notes)
+
+
+def test_단가만_고치면_연결_상태는_그대로(team):
+    pid = _priced(team, "Claude")
+    team.set_provider_status(pid, "ok")
+    team.update_provider(pid, won_in="4,200")
+    row = team.provider(pid)
+    assert row["status"] == "ok" and row["won_in"] == 4200
+    with pytest.raises(StoreError):
+        team.update_provider(pid, won_in="비쌈")
+
+
+def test_실패한_호출은_돈으로_세지_않는다(team):
+    _priced(team, "Gemini", won_in=1_000_000, won_out=1_000_000)
+    fake = Fake({"generateContent": (500, "{}")})
+    runner.run_command(team, "줄여 줘", "요약", transport=fake)
+    assert team.spent_month("Gemini") == 0
+
+
+def test_월_예산에_닿으면_유료는_멈추고_무료는_돈다(team):
+    _priced(team, "Claude", won_in=1_000_000, won_out=1_000_000)      # 한 번에 7원
+    team.set_setting("monthly_budget_won", "7")
+    fake = Fake()
+    assert runner.run_command(team, "하나", "글쓰기", transport=fake)["status"] == "ok"
+    out = runner.run_command(team, "둘", "글쓰기", transport=fake)
+    assert out["status"] == "failed" and "월 예산" in out["message"]
+    assert sum("/v1/messages" in c[1] for c in fake.calls) == 1       # 두 번째는 부르지도 않았다
+    team.add_provider("무료 글쟁이", plan="free", env_key="XAI_API_KEY", model="f-1", tasks="글쓰기",
+                      base_url="https://free.example/v1")
+    out = runner.run_command(team, "셋", "글쓰기", transport=fake)
+    assert out["status"] == "ok" and out["provider"] == "무료 글쟁이"
+
+
+def test_AI_별_월_한도는_그_AI_만_멈춘다(team):
+    pid = _priced(team, "Gemini", won_in=1_000_000, won_out=1_000_000)   # 한 번에 10원
+    team.update_provider(pid, monthly_won=10)
+    fake = Fake()
+    assert runner.run_command(team, "하나", "요약", transport=fake)["provider"] == "Gemini"
+    out = runner.run_command(team, "둘", "요약", transport=fake)
+    assert out["provider"] == "Claude" and "월 10원 한도" in team.runs()[0]["note"]
+
+
+def test_루틴은_단계마다_쓴_돈을_더한다(morning):
+    store, rid = morning
+    _priced(store, "Gemini", won_in=1_000_000, won_out=1_000_000)       # 10원
+    _priced(store, "Claude", won_in=1_000_000, won_out=1_000_000)       # 7원
+    runner.run_routine(store, rid, transport=Fake())
+    assert store.runs()[0]["cost_won"] == 17 and store.spent_month() == 17
+
+
+def test_고쳐서_다시는_새_초안을_승인함에_넣는다(team):
+    runner.run_command(team, "소개 글", "글쓰기", transport=Fake())
+    old = team.approvals("draft")[0]
+    fake = Fake()
+    out = runner.redo(team, old["id"], "더 짧게", by="홍길동", transport=fake)
+    assert out["status"] == "ok"
+    sent = json.dumps(fake.calls[-1][3], ensure_ascii=False)
+    assert "더 짧게" in sent and "클로드 답" in sent and runner.AI_MARK not in sent
+    waiting = team.approvals("draft")
+    assert [a["id"] for a in waiting] == [out["approval_id"]] and waiting[0]["parent"] == old["id"]
+    assert team.approval(old["id"])["status"] == "revised"
+    assert team.publish_queue() == []                  # 고쳐서 다시는 승인이 아니다
+
+
+def test_고쳐서_다시가_막히면_초안은_그대로(team):
+    runner.run_command(team, "소개 글", "글쓰기", transport=Fake())
+    old = team.approvals("draft")[0]
+    with pytest.raises(StoreError):
+        runner.redo(team, old["id"], "", by="홍길동", transport=Fake())      # 고칠 점이 없다
+    out = runner.redo(team, old["id"], "더 짧게", by="홍길동",
+                      transport=Fake({"/v1/messages": (500, "{}")}))
+    assert out["status"] == "failed"
+    assert [a["id"] for a in team.approvals("draft")] == [old["id"]]
+    team.decide(old["id"], approve=True, by="홍길동")
+    with pytest.raises(StoreError):
+        runner.redo(team, old["id"], "더 짧게", by="홍길동", transport=Fake())  # 이미 승인한 것
+
+
+def test_화면에서_본문을_보고_고쳐서_다시_승인한다(program, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
+    monkeypatch.setattr(engines, "_http", Fake())
+    handle = load_handler(program)
+    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
+    assert go("clear_examples").startswith("saved=")
+    assert go("provider_add", name="Claude", env_key="ANTHROPIC_API_KEY", model="c-1", tasks="글쓰기",
+              won_in="1000000", won_out="1000000").startswith("saved=")
+    assert go("command", text="소개 글", task="글쓰기", provider="알아서 (담당표대로)").startswith("saved=")
+
+    def tab(key):
+        return next(t for t in _console(program).tabs if t.key == key)
+
+    bodies = [p for p in tab("approvals").panels if p.key.startswith("wait_body_")]
+    assert len(bodies) == 1 and any("클로드 답" in line for line in bodies[0].lines)
+    first = bodies[0].key.rsplit("_", 1)[1]
+    assert go("decide", item=f"{first} — 소개 글", decision="고쳐서 다시", by="", note="짧게").startswith("error=")
+    assert go("decide", item=f"{first} — 소개 글", decision="고쳐서 다시", by="홍길동", note="").startswith("error=")
+    out = go("decide", item=f"{first} — 소개 글", decision="고쳐서 다시", by="홍길동", note="짧게")
+    assert out.startswith("saved=") and "다시 만들었습니다" in out
+    second = [p for p in tab("approvals").panels if p.key.startswith("wait_body_")][0].key.rsplit("_", 1)[1]
+    assert second != first
+    assert not [p for p in tab("queue").panels if p.key.startswith("queue_body_")]
+    assert go("decide", item=f"{second} — 소개 글", decision="승인", by="홍길동").startswith("saved=")
+    queued = [p for p in tab("queue").panels if p.key.startswith("queue_body_")]
+    assert len(queued) == 1 and "홍길동" in queued[0].intro
+    stat = next(s for s in _console(program).stats if s.label == "이번 달 쓴 돈")
+    assert stat.value == "14원"                         # 7원 × 두 번
+
+
+def test_본문은_다섯_건까지만_펼친다(team, program):
+    import webui as hub_ui  # noqa: F401 — load_handler 가 올린 모듈
+    for n in range(7):
+        team.add_approval(f"글 {n}", "본문")
+    panels = hub_ui._body_panels(team.approvals("draft"), "wait")
+    assert len(panels) == 6 and "2건" in panels[-1].title
+
+
+def test_4단계가_끝났다고_적혀_있다():
+    assert STAGES[4].state == DONE

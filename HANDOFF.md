@@ -40,7 +40,7 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
 - 원본은 그 아티팩트의 `src/page.txt`, `src/rounds/*.txt`. 새 회차를 더하려면
   Artifact read(`path`)로 받아 `page.html`·`rounds/*.html` 로 되돌리고, 사진은 `img/` 에 있는 것을 그대로 둔 채
   새 사진만 `tools/review_page.py img` → `build` → 같은 url 로 publish (새 사진·새 조각만 `files` 에).
-- AI 루틴 대시보드 기획안(2026-12-11, **승인 기다림 — 아직 만든 것 없음**): https://claude.ai/artifact/WNkHAe1tev8t3sCzQuyLQg
+- AI 루틴 대시보드 기획안(2026-12-11, 승인됨 · 만드는 중): https://claude.ai/artifact/WNkHAe1tev8t3sCzQuyLQg
   Aside 루틴(무료 3개·PC 켜져 있어야 함)을 보완하는 서버형 루틴 대시보드. 8단계·약 26시간.
   확정(2회차): **17번 프로그램**, Cloud Run, AI 계정은 [+ 추가]로 제한 없이 + AI 별 «업무 지시서»
   (예: 조사=Gemini, 이미지=나노바나나, 동영상=Grok). «Dust» 는 **Claude Duet** 이었다 — Claude 연결 문(MCP) 하나로
@@ -49,8 +49,12 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   **1·2·3단계 완료(2026-12-11)**: `products/routine-hub/` — 화면 틀, AI 등록·업무 지시서·담당표, 연결 확인,
   명령 한 줄 실행(Claude·Gemini·OpenAI 규격, 막히면 다음 AI), 승인함→발행 대기, 루틴 예약 실행(`cli.py tick --loop`,
   한국 시각, 같은 때 한 번만, 밀린 것은 몰아 돌리지 않음). 시험은 가짜 AI 서버로 62개 통과.
+  **4단계 완료(2026-12-11)**: 승인함·발행 대기에 본문 펼침(5건까지), «고쳐서 다시»(`runner.redo` — 새 초안이
+  나온 뒤에야 앞엣것을 닫음, 승인으로 치지 않음), 쓴 돈 = 토큰 × 사장님이 적은 단가(`won_in/won_out/won_image`,
+  값을 짐작해 넣지 않음), 월 예산·AI 별 월 한도에 닿으면 유료 AI 만 건너뜀(`store.blocked_by_money`). 시험 74개.
+  동작 뒤에는 늘 첫 탭으로 돌아가므로(공용 `dashboard/webapp.py` app_do) «골라서 보기» 대신 펼쳐 보이는 쪽을 택함.
   **실제 키로는 아직 못 불러 봄**(이 작업 환경에 키 없음). 동영상은 서버에서 아직 안 만듦.
-  다음은 4단계(승인함 본문·비용 한도). 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
+  휴대폰 폭에서 실행 기록·AI 표가 가로로 넘침(8단계). 다음은 5단계(웹 명령). 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.
 
 ## 로컬 화면 시험 (진짜 AI 없이)

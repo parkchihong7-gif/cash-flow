@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from . import engines
-from .store import Store, StoreError
+from .store import Store, StoreError, cost_of
 from .tasks import ALWAYS_REVIEW
 
 AI_MARK = "※ 이 내용은 AI 가 생성했습니다."
@@ -55,26 +55,33 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
              outputs: Path | None = None) -> dict:
     """한 단계를 해 본다. 기록은 하지 않는다 — 부른 쪽(명령·루틴)이 한다.
 
-    돌려주는 것: {status: ok|pc|failed, provider, result, note, tokens_in, tokens_out}
+    돌려주는 것: {status: ok|pc|failed, provider, result, note, tokens_in, tokens_out, cost}
+
+    돈: 월 예산이나 그 AI 의 월 한도에 닿았으면 **유료 AI 는 부르지 않고 건너뛴다.**
+    무료 등급은 계속 맡는다. 한도는 «부르기 전» 에 보므로 마지막 한 번은 조금 넘을 수 있다.
     """
     queue = lineup(store, task, chosen)
     if not queue:
         return {"status": "failed", "provider": "", "result": "",
-                "note": f"«{task}» 을 맡을 AI 가 없습니다", "tokens_in": 0, "tokens_out": 0}
+                "note": f"«{task}» 을 맡을 AI 가 없습니다", "tokens_in": 0, "tokens_out": 0, "cost": 0}
     if task == "동영상" and all(p["connect"] == "api" for p in queue):
         return {"status": "failed", "provider": queue[0]["name"], "result": "",
                 "note": "동영상은 아직 서버에서 만들지 않습니다. «PC 에서 실행» AI 에 맡겨 주세요",
-                "tokens_in": 0, "tokens_out": 0}
+                "tokens_in": 0, "tokens_out": 0, "cost": 0}
     skipped: list[str] = []
     for provider in queue:
         name = provider["name"]
         if provider["connect"] == "pc":
             return {"status": "pc", "provider": name, "result": "",
                     "note": "; ".join(skipped + [f"{name}: PC 에서 할 일로 남김"]),
-                    "tokens_in": 0, "tokens_out": 0}
+                    "tokens_in": 0, "tokens_out": 0, "cost": 0}
         limit = provider["daily_limit"]
         if limit and store.calls_today(name) >= limit:
             skipped.append(f"{name}: 하루 {limit}번 한도")
+            continue
+        money = store.blocked_by_money(provider)
+        if money:
+            skipped.append(f"{name}: {money}")
             continue
         try:
             answer = engines.ask(provider, system_prompt(provider, task), text,
@@ -90,10 +97,12 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
             result = (result + "\n" if result else "") + "\n".join(f"그림 파일: {f}" for f in files)
         store.set_provider_status(provider["id"], "ok", "")
         store.count_call(name)
+        cost = cost_of(provider, answer.tokens_in, answer.tokens_out, len(answer.images))
+        store.add_cost(name, cost)
         return {"status": "ok", "provider": name, "result": result, "note": "; ".join(skipped),
-                "tokens_in": answer.tokens_in, "tokens_out": answer.tokens_out}
+                "tokens_in": answer.tokens_in, "tokens_out": answer.tokens_out, "cost": cost}
     return {"status": "failed", "provider": queue[0]["name"], "result": "",
-            "note": "; ".join(skipped), "tokens_in": 0, "tokens_out": 0}
+            "note": "; ".join(skipped), "tokens_in": 0, "tokens_out": 0, "cost": 0}
 
 
 def _marked(store: Store, text: str) -> str:
@@ -122,9 +131,10 @@ def run_command(store: Store, text: str, task: str, chosen: str = "", *, source:
                 "message": "맡을 수 있는 AI 가 없었습니다 — " + note}
     result = _marked(store, got["result"])
     run_id = store.add_run(text, source=source, provider=name, status="ok", seconds=seconds, note=note,
-                           result=result, tokens_in=got["tokens_in"], tokens_out=got["tokens_out"])
+                           result=result, tokens_in=got["tokens_in"], tokens_out=got["tokens_out"],
+                           cost_won=got["cost"])
     if task in ALWAYS_REVIEW:
-        store.add_approval(text[:60], result, provider=name)
+        store.add_approval(text[:60], result, provider=name, task=task, prompt=text)
         where = "승인함에 넣었습니다"
     else:
         where = "실행 기록에서 결과를 보세요"
@@ -150,6 +160,8 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
     parts: list[str] = []
     carried = ""
     tokens_in = tokens_out = 0
+    cost = 0.0
+    last_task = last_prompt = ""
     status = "ok"
     try:
         for n, step in enumerate(routine["step_list"], 1):
@@ -164,6 +176,8 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
                 notes.append(f"{n}단계 {got['note']}")
             tokens_in += got["tokens_in"]
             tokens_out += got["tokens_out"]
+            cost += got["cost"]
+            last_task, last_prompt = task, (step.get("prompt") or task).strip()
             if got["status"] != "ok":
                 status = got["status"]
                 notes.append(f"{n}단계({task})에서 멈춤")
@@ -176,11 +190,13 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
     seconds = time.monotonic() - started
     result = _marked(store, "\n\n".join(parts)) if parts else ""
     store.finish_run(run_id, status=status, seconds=seconds, provider=" → ".join(who),
-                     note="; ".join(notes), result=result, tokens_in=tokens_in, tokens_out=tokens_out)
+                     note="; ".join(notes), result=result, tokens_in=tokens_in, tokens_out=tokens_out,
+                     cost_won=cost)
     if status == "ok":
         if routine["needs_approval"]:
             title = f"{routine['name']} · {store.runs(1)[0]['started']}"
-            store.add_approval(title, result, routine_id=routine_id, provider=" → ".join(who))
+            store.add_approval(title, result, routine_id=routine_id, provider=" → ".join(who),
+                               task=last_task, prompt=last_prompt)
             message = f"«{routine['name']}» 끝 ({seconds:.0f}초) · 승인함에 넣었습니다"
         else:
             message = f"«{routine['name']}» 끝 ({seconds:.0f}초) · 실행 기록에 결과가 있습니다"
@@ -189,6 +205,49 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
     else:
         message = f"«{routine['name']}» 실패 — " + "; ".join(notes)
     return {"status": status, "run_id": run_id, "message": message}
+
+
+def redo(store: Store, approval_id: int, feedback: str, *, by: str = "", transport=None,
+         outputs: Path | None = None) -> dict:
+    """[고쳐서 다시] — 고칠 점을 붙여 한 번 더 만든다.
+
+    새것은 **다시 «승인 기다림»** 으로 들어간다. 앞엣것은 새것이 나온 뒤에야 닫는다 —
+    AI 가 막혀 못 만들었는데 초안까지 사라지는 일이 없게.
+    """
+    feedback = (feedback or "").strip()
+    if not feedback:
+        raise StoreError("어디를 어떻게 고칠지 메모 칸에 적어 주세요")
+    old = store.approval(approval_id)
+    if old["status"] != "draft":
+        raise StoreError("승인 기다리는 것만 고쳐서 다시 만들 수 있습니다")
+    task = old["task"] or "글쓰기"
+    if task == "이미지":                 # 그림은 고쳐 쓰지 못한다. 처음 주문에 고칠 점을 붙여 새로 그린다
+        text = f"{old['prompt'] or old['title']}\n\n[고칠 점]\n{feedback}"
+    else:
+        body = old["body"].replace(AI_MARK, "").strip()
+        text = (f"아래 초안을 [고칠 점] 대로 고쳐 주세요. 고칠 점과 상관없는 곳은 그대로 둡니다. "
+                f"고친 글만 답합니다.\n\n[고칠 점]\n{feedback}\n\n[초안]\n{body[:12000]}")
+    if not lineup(store, task):
+        raise StoreError(f"«{task}» 을 맡을 AI 가 없습니다. AI 연결·담당표에서 정해 주세요")
+    started = time.monotonic()
+    got = _attempt(store, text, task, transport=transport, outputs=outputs)
+    seconds = time.monotonic() - started
+    title = f"다시: {old['title']}"[:80]
+    if got["status"] != "ok":
+        note = got["note"] or "PC 에서 실행하는 AI 차례라 서버에서 만들지 못했습니다"
+        store.add_run(title, routine_id=old["routine_id"], source="승인함", provider=got["provider"],
+                      status="failed", seconds=seconds, note=note)
+        return {"status": "failed", "approval_id": None,
+                "message": "다시 만들지 못했습니다. 초안은 그대로 있습니다 — " + note}
+    result = _marked(store, got["result"])
+    store.add_run(title, routine_id=old["routine_id"], source="승인함", provider=got["provider"], status="ok",
+                  seconds=seconds, note=got["note"], result=result, tokens_in=got["tokens_in"],
+                  tokens_out=got["tokens_out"], cost_won=got["cost"])
+    new_id = store.add_approval(old["title"], result, routine_id=old["routine_id"], provider=got["provider"],
+                                task=task, prompt=old["prompt"], parent=approval_id)
+    store.mark_revised(approval_id, by=by, note="고칠 점: " + feedback)
+    return {"status": "ok", "approval_id": new_id,
+            "message": f"{got['provider']} 이 다시 만들었습니다 · 승인함 {new_id}번으로 들어왔습니다"}
 
 
 def tick(store: Store, *, at=None, transport=None, outputs: Path | None = None) -> list[dict]:

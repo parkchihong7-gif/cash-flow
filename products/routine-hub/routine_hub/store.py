@@ -56,13 +56,14 @@ CREATE TABLE IF NOT EXISTS approvals(
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS calls(name TEXT, day TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(name, day));
 CREATE TABLE IF NOT EXISTS slots(routine_id INTEGER, slot TEXT, PRIMARY KEY(routine_id, slot));
+CREATE TABLE IF NOT EXISTS costs(name TEXT, month TEXT, won REAL DEFAULT 0, PRIMARY KEY(name, month));
 """
 
 CADENCE = {"daily": "매일", "weekly": "매주", "hourly": "매시간", "manual": "손으로"}
 RUN_STATUS = {"ok": "성공", "failed": "실패", "waiting": "기다림", "running": "도는 중",
               "pc": "PC 할 일", "missed": "놓침"}
 APPROVAL_STATUS = {"draft": "승인 기다림", "approved": "발행 대기",
-                   "rejected": "버림", "published": "발행함"}
+                   "rejected": "버림", "published": "발행함", "revised": "고쳐서 다시 만듦"}
 #: 나중 단계에서 붙인 칸. 예전 파일을 열어도 깨지지 않게 없으면 더한다.
 MIGRATIONS = [
     ("providers", "api_kind", "TEXT DEFAULT ''"),
@@ -72,6 +73,13 @@ MIGRATIONS = [
     ("runs", "result", "TEXT DEFAULT ''"),
     ("runs", "tokens_in", "INTEGER DEFAULT 0"),
     ("runs", "tokens_out", "INTEGER DEFAULT 0"),
+    # 4단계 — 값은 짐작하지 않는다. 사장님이 그 회사 가격표를 보고 적은 단가로만 계산한다.
+    ("providers", "won_in", "REAL DEFAULT 0"),       # 입력 100만 토큰당 원
+    ("providers", "won_out", "REAL DEFAULT 0"),      # 출력 100만 토큰당 원
+    ("providers", "won_image", "REAL DEFAULT 0"),    # 그림 1장당 원
+    ("approvals", "task", "TEXT DEFAULT ''"),
+    ("approvals", "prompt", "TEXT DEFAULT ''"),
+    ("approvals", "parent", "INTEGER DEFAULT 0"),    # 고쳐서 다시 만든 것이면 앞엣것 번호
 ]
 API_KINDS = ("anthropic", "gemini", "openai")
 
@@ -120,7 +128,8 @@ class Store:
                      vendor: str = "", model: str = "", env_key: str = "",
                      tasks: str | list[str] = "", instructions: str = "",
                      daily_limit: int = 0, monthly_won: int = 0, fallback: str = "",
-                     api_kind: str = "", base_url: str = "", example: bool = False) -> int:
+                     api_kind: str = "", base_url: str = "", example: bool = False,
+                     won_in: float = 0, won_out: float = 0, won_image: float = 0) -> int:
         name = (name or "").strip()
         if not name:
             raise StoreError("AI 이름을 적어 주세요")
@@ -136,12 +145,13 @@ class Store:
         with self._db() as db:
             cur = db.execute(
                 "INSERT INTO providers(name,vendor,connect,plan,model,env_key,tasks,instructions,"
-                "daily_limit,monthly_won,fallback,example,created,api_kind,base_url)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "daily_limit,monthly_won,fallback,example,created,api_kind,base_url,"
+                "won_in,won_out,won_image) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, vendor, connect, plan if plan in ("free", "paid") else "paid", model,
                  env_key.strip(), ", ".join(words), instructions.strip(),
                  max(0, int(daily_limit or 0)), max(0, int(monthly_won or 0)), fallback.strip(),
-                 int(example), _now(), api_kind, base_url))
+                 int(example), _now(), api_kind, base_url,
+                 _price(won_in), _price(won_out), _price(won_image)))
             return cur.lastrowid
 
     def provider(self, provider_id: int) -> dict:
@@ -154,7 +164,8 @@ class Store:
         """업무 지시서 고치기. 넘긴 칸만 바꾼다."""
         self.provider(provider_id)
         allowed = {"model", "env_key", "tasks", "instructions", "daily_limit", "monthly_won",
-                   "fallback", "api_kind", "base_url"}
+                   "fallback", "api_kind", "base_url", "won_in", "won_out", "won_image"}
+        prices = {"won_in", "won_out", "won_image"}
         clean = {}
         for key, value in changes.items():
             if key not in allowed:
@@ -169,12 +180,17 @@ class Store:
                 value = _clean_url(value)
             if key in ("daily_limit", "monthly_won"):
                 value = max(0, int(value or 0))
+            if key in prices:
+                value = _price(value)
             clean[key] = value.strip() if isinstance(value, str) else value
         if not clean:
             return
+        # 단가·한도만 고쳤으면 연결 상태는 그대로 둔다. 키·모델·주소를 고쳤을 때만 다시 확인하게 한다.
+        recheck = bool(set(clean) & {"model", "env_key", "api_kind", "base_url"})
         with self._db() as db:
-            db.execute(f"UPDATE providers SET {', '.join(k + '=?' for k in clean)}, status='unchecked' "
-                       "WHERE id=?", (*clean.values(), provider_id))
+            db.execute(f"UPDATE providers SET {', '.join(k + '=?' for k in clean)}"
+                       + (", status='unchecked'" if recheck else "") + " WHERE id=?",
+                       (*clean.values(), provider_id))
 
     def set_provider_status(self, provider_id: int, status: str, note: str = "") -> None:
         with self._db() as db:
@@ -192,6 +208,48 @@ class Store:
         with self._db() as db:
             db.execute("INSERT INTO calls(name,day,n) VALUES(?,?,1) "
                        "ON CONFLICT(name,day) DO UPDATE SET n=n+1", (name, today))
+
+    # ───────────────────────────────────────────── 쓴 돈
+    def add_cost(self, name: str, won: float) -> None:
+        """이 AI 가 이번 달 쓴 돈에 더한다. 실패한 호출은 부르지 않는다(돈이 나가지 않았으므로)."""
+        if won <= 0:
+            return
+        with self._db() as db:
+            db.execute("INSERT INTO costs(name,month,won) VALUES(?,?,?) "
+                       "ON CONFLICT(name,month) DO UPDATE SET won=won+excluded.won",
+                       (name, _month(), float(won)))
+
+    def spent_month(self, name: str | None = None) -> float:
+        """이번 달(한국 시각) 쓴 돈. 이름을 주면 그 AI 것만. 예시 기록은 세지 않는다."""
+        if name is None:
+            return self._rows("SELECT COALESCE(SUM(won),0) AS s FROM costs WHERE month=?", _month())[0]["s"]
+        return self._rows("SELECT COALESCE(SUM(won),0) AS s FROM costs WHERE month=? AND name=?",
+                          _month(), name)[0]["s"]
+
+    def calls_month(self, name: str) -> int:
+        return self._rows("SELECT COALESCE(SUM(n),0) AS n FROM calls WHERE name=? AND day LIKE ?",
+                          name, _month() + "%")[0]["n"]
+
+    def budget(self) -> int:
+        try:
+            return max(0, int(self.settings()["monthly_budget_won"] or 0))
+        except ValueError:
+            return 0
+
+    def blocked_by_money(self, provider: dict) -> str:
+        """돈 때문에 이 AI 를 부르면 안 되는 까닭. 불러도 되면 빈 문자열.
+
+        **무료 등급은 막지 않는다.** 돈이 드는(유료 · API 키) AI 만 본다.
+        """
+        if provider["plan"] != "paid" or provider["connect"] != "api":
+            return ""
+        budget = self.budget()
+        if budget and self.spent_month() >= budget:
+            return f"월 예산 {budget:,}원 한도"
+        own = provider.get("monthly_won") or 0
+        if own and self.spent_month(provider["name"]) >= own:
+            return f"이 AI 의 월 {own:,}원 한도"
+        return ""
 
     def providers(self, only_enabled: bool = False) -> list[dict]:
         rows = self._rows("SELECT * FROM providers ORDER BY id")
@@ -320,19 +378,24 @@ class Store:
     def runs(self, limit: int = 50) -> list[dict]:
         return self._rows("SELECT * FROM runs ORDER BY id DESC LIMIT ?", limit)
 
-    def spent_won(self) -> int:
-        return self._rows("SELECT COALESCE(SUM(cost_won),0) AS s FROM runs")[0]["s"]
+    def run(self, run_id: int) -> dict:
+        rows = self._rows("SELECT * FROM runs WHERE id=?", run_id)
+        if not rows:
+            raise StoreError("그 번호의 기록이 없습니다")
+        return rows[0]
 
     # ───────────────────────────────────────────── 승인함 → 발행 대기
     def add_approval(self, title: str, body: str = "", *, routine_id: int | None = None,
-                     provider: str = "", example: bool = False) -> int:
+                     provider: str = "", example: bool = False, task: str = "",
+                     prompt: str = "", parent: int = 0) -> int:
         """항상 «승인 기다림» 으로 들어간다. 상태를 정해서 넣는 길이 없다."""
         if not (title or "").strip():
             raise StoreError("제목이 없습니다")
         with self._db() as db:
             cur = db.execute(
-                "INSERT INTO approvals(routine_id,title,body,provider,example,created) VALUES(?,?,?,?,?,?)",
-                (routine_id, title.strip(), body, provider, int(example), _now()))
+                "INSERT INTO approvals(routine_id,title,body,provider,example,created,task,prompt,parent)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (routine_id, title.strip(), body, provider, int(example), _now(), task, prompt, parent))
             return cur.lastrowid
 
     def approvals(self, status: str | None = None) -> list[dict]:
@@ -354,6 +417,21 @@ class Store:
             db.execute("UPDATE approvals SET status=?, approved_by=?, note=?, decided=? WHERE id=?",
                        (status, by, note.strip(), _now(), approval_id))
             return status
+
+    def approval(self, approval_id: int) -> dict:
+        rows = self._rows("SELECT * FROM approvals WHERE id=?", approval_id)
+        if not rows:
+            raise StoreError("그 번호가 없습니다")
+        return rows[0]
+
+    def mark_revised(self, approval_id: int, *, by: str, note: str) -> None:
+        """«고쳐서 다시» — 앞엣것은 닫는다. 승인이 아니므로 발행 대기로 가지 않는다."""
+        with self._db() as db:
+            done = db.execute("UPDATE approvals SET status='revised', approved_by=?, note=?, decided=? "
+                              "WHERE id=? AND status='draft'",
+                              (by.strip(), note.strip()[:300], _now(), approval_id)).rowcount
+        if not done:
+            raise StoreError("승인 기다리는 것만 고쳐서 다시 만들 수 있습니다")
 
     def publish_queue(self) -> list[dict]:
         """발행 대기 — 사람이 승인한 것만. Aside·확장 프로그램이 읽어 갈 목록(7단계)."""
@@ -403,8 +481,8 @@ class Store:
             "waiting": len(self.approvals("draft")),
             "queue": len(self.publish_queue()),
             "failed": sum(1 for r in self.runs(200) if r["status"] == "failed"),
-            "spent": self.spent_won(),
-            "budget": int(self.settings()["monthly_budget_won"] or 0),
+            "spent": self.spent_month(),
+            "budget": self.budget(),
         }
 
 
@@ -416,6 +494,37 @@ def guess_kind(name: str, vendor: str = "") -> str:
     if "gemini" in text or "google" in text or "나노바나나" in text:
         return "gemini"
     return "openai"
+
+
+def _month() -> str:
+    return schedule.now().strftime("%Y-%m")
+
+
+def _price(value) -> float:
+    """단가 칸. 비우면 0. 쉼표는 봐준다."""
+    text = str(value if value is not None else "").replace(",", "").strip()
+    if not text:
+        return 0.0
+    try:
+        number = float(text)
+    except ValueError:
+        raise StoreError("단가는 숫자로 적어 주세요 (예: 4200)") from None
+    if number < 0:
+        raise StoreError("단가는 0 이상이어야 합니다")
+    return number
+
+
+def cost_of(provider: dict, tokens_in: int = 0, tokens_out: int = 0, images: int = 0) -> float:
+    """쓴 돈(원) = 토큰 × 사장님이 적은 단가. 단가를 안 적었으면 0 — 값을 짐작하지 않는다."""
+    return ((tokens_in or 0) * (provider.get("won_in") or 0)
+            + (tokens_out or 0) * (provider.get("won_out") or 0)) / 1_000_000 \
+        + (images or 0) * (provider.get("won_image") or 0)
+
+
+def needs_price(provider: dict) -> bool:
+    """유료 · API 키 계정인데 단가가 비어 있다 — 예산 한도가 이 AI 를 지켜 주지 못한다."""
+    return (provider["plan"] == "paid" and provider["connect"] == "api"
+            and not (provider.get("won_in") or provider.get("won_out") or provider.get("won_image")))
 
 
 def _clean_url(url: str) -> str:

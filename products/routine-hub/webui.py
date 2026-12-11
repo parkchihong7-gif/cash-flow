@@ -31,13 +31,14 @@ from routine_hub.engines import KINDS                                           
 from routine_hub.seed import seed                                                # noqa: E402
 from routine_hub.stages import DONE, NOW, STAGES, summary                        # noqa: E402
 from routine_hub.store import (                                                  # noqa: E402
-    APPROVAL_STATUS, CADENCE, RUN_STATUS, Store, StoreError,
+    APPROVAL_STATUS, CADENCE, RUN_STATUS, Store, StoreError, needs_price,
 )
 from routine_hub.tasks import (                                                  # noqa: E402
     ALWAYS_REVIEW, CONNECT, CONNECT_LABEL, PLAN_LABEL, TASK_NAMES, TASKS,
 )
 
 AUTO = "알아서 (담당표대로)"
+REDO = "고쳐서 다시"
 
 
 def _store() -> Store:
@@ -46,8 +47,19 @@ def _store() -> Store:
     return store
 
 
-def _won(value: int) -> str:
-    return f"{int(value):,}원"
+def _won(value: float) -> str:
+    """원. 100원 아래 잔돈은 소수 한 자리까지 — 한 번 부르는 값이 0.3원이어도 0원으로 보이지 않게."""
+    value = float(value or 0)
+    if 0 < value < 100 and round(value, 1) != int(value):
+        return f"{value:,.1f}원"
+    return f"{round(value):,}원"
+
+
+def _body_lines(text: str, limit: int = 6000) -> list[str]:
+    lines = [line for line in (text or "")[:limit].splitlines() if line.strip()]
+    if len(text or "") > limit:
+        lines.append(f"… (길어서 앞 {limit:,}자만 보입니다)")
+    return lines or ["(본문이 비어 있습니다)"]
 
 
 def _pick_id(text: str) -> int:
@@ -207,16 +219,39 @@ def _approvals_panel(store: Store) -> Panel:
                     "AI 가 만든 글·그림·영상은 **이름을 적고 승인해야** 발행 대기나 전달로 넘어갑니다. "
                     "이 단계는 기능이 아니라 안전장치라 끌 수 없습니다.", tone="warn")],
         table=Table(headers=["번호", "제목", "만든 AI", "만든 때"], rows=rows,
-                    note="본문 보기와 [고쳐서 다시] 는 4단계에서 붙습니다."),
+                    note="본문은 바로 아래에 번호대로 펼쳐져 있습니다."),
         fields=[
             Field("item", "무엇을", "select",
                   options=[f"{a['id']} — {a['title']}" for a in waiting]
                   or ["— 승인 기다리는 것이 없습니다 —"]),
-            Field("decision", "어떻게", "select", default="승인", options=["승인", "버림"]),
+            Field("decision", "어떻게", "select", default="승인", options=["승인", "버림", REDO],
+                  help="**고쳐서 다시** 는 아래 메모에 적은 대로 AI 가 한 번 더 만듭니다. "
+                       "새것은 다시 여기로 들어오고, 승인된 것으로 치지 않습니다."),
             Field("by", "확인한 사람", "text", required=True, placeholder="홍길동"),
-            Field("note", "메모", "text", placeholder="제목 고침"),
+            Field("note", "메모 · 고칠 점", "textarea", rows=2,
+                  placeholder="고쳐서 다시일 때: 제목을 더 짧게, 셋째 문단은 빼기"),
         ],
         action="do:decide", action_label="처리")
+
+
+SHOW_BODIES = 5
+
+
+def _body_panels(rows: list[dict], kind: str) -> list[Panel]:
+    """본문을 번호대로 펼친다. 한 화면에 다섯 건까지 — 나머지는 앞엣것을 처리하면 올라온다."""
+    panels = []
+    for a in rows[:SHOW_BODIES]:
+        made = f"만든 AI: {a['provider'] or '—'} · {a['created'] or ''}"
+        if a.get("parent"):
+            made += f" · {a['parent']}번을 고쳐서 다시 만든 것"
+        if kind == "queue":
+            made += f" · 승인: {a['approved_by']} ({a['decided'] or ''})"
+        panels.append(Panel(key=f"{kind}_body_{a['id']}", title=f"{a['id']}번 — {a['title']}",
+                            intro=made, lines=_body_lines(a["body"])))
+    if len(rows) > SHOW_BODIES:
+        panels.append(Panel(key=f"{kind}_more", title=f"그 밖에 {len(rows) - SHOW_BODIES}건",
+                            intro="위의 것을 처리하면 다음 것이 차례로 보입니다."))
+    return panels
 
 
 def _queue_panel(store: Store) -> Panel:
@@ -228,6 +263,7 @@ def _queue_panel(store: Store) -> Panel:
             Note("이 프로그램은 글을 올리지 않습니다",
                  "여기에는 **승인된 것만** 쌓입니다. 올리는 일은 사장님이 직접 하시거나, "
                  "사장님 PC 의 Aside 루틴·확장 프로그램이 이 목록을 읽어 가서 합니다(7단계에서 연결). "
+                 "아래에 펼쳐진 본문을 복사해 쓰시면 됩니다. "
                  "로그인 화면을 대신 누르는 기능은 넣지 않습니다.", tone=""),
             Note("하루에 많이 올리면 계정이 위험합니다",
                  "네이버는 자동으로 여러 편을 올리다 계정 보호조치를 받은 일이 있습니다. "
@@ -250,23 +286,74 @@ def _runs_panel(store: Store) -> Panel:
     counts = store.counts()
     return Panel(
         key="runs", title="실행 기록",
-        notes=[Note(f"이번 달 쓴 돈 {_won(counts['spent'])} / 한도 {_won(counts['budget'])}",
-                    "한도에 닿으면 돈이 드는 루틴을 멈춥니다(4단계). 무료 등급 AI 는 계속 돕니다.")],
+        notes=[_money_note(store)],
         table=Table(headers=["언제", "무엇을", "어디서 시킴", "담당 AI", "걸린 시간", "쓴 돈", "결과"],
                     rows=rows, tones=tones, numeric=[4, 5],
                     note="«어디서 시킴» 은 화면·예약·Claude Duet·Aside·텔레그램 중 하나입니다."))
 
 
-def _result_panel(store: Store) -> Panel:
-    done = [r for r in store.runs() if r.get("result")]
-    if not done:
-        return Panel(key="result", title="가장 최근 답",
-                     intro="아직 받은 답이 없습니다. **명령** 탭에서 한 줄 보내 보세요.")
-    last = done[0]
+def _money_note(store: Store) -> Note:
+    spent, budget = store.spent_month(), store.budget()
+    if not budget:
+        return Note(f"이번 달 쓴 돈 {_won(spent)} · 한도를 정하지 않았습니다",
+                    "**설정·예산** 탭에서 월 예산 한도를 정하면, 닿았을 때 돈이 드는 AI 를 멈춥니다.")
+    if spent >= budget:
+        return Note(f"월 예산 한도에 닿았습니다 — {_won(spent)} / {_won(budget)}",
+                    "**돈이 드는(유료) AI 는 다음 달까지 부르지 않습니다.** 무료 등급 AI 는 계속 돕니다. "
+                    "더 쓰시려면 **설정·예산** 에서 한도를 올리세요.", tone="bad")
+    return Note(f"이번 달 쓴 돈 {_won(spent)} / 한도 {_won(budget)}",
+                "한도에 닿으면 돈이 드는(유료) AI 를 멈춥니다. 무료 등급 AI 는 계속 돕니다.",
+                tone="warn" if spent >= budget * 0.8 else "")
+
+
+def _cost_panel(store: Store) -> Panel:
+    rows, tones = [], []
+    unpriced = []
+    for p in store.providers():
+        if p["connect"] != "api":
+            continue
+        price = " · ".join(x for x in (
+            f"입력 {p['won_in']:,.0f}" if p["won_in"] else "",
+            f"출력 {p['won_out']:,.0f}" if p["won_out"] else "",
+            f"그림 {p['won_image']:,.0f}/장" if p["won_image"] else "") if x)
+        stop = store.blocked_by_money(p)
+        if needs_price(p):
+            unpriced.append(p["name"])
+        rows.append([p["name"] + (" (예시)" if p["example"] else ""), PLAN_LABEL[p["plan"]],
+                     f"{store.calls_month(p['name'])}번", _won(store.spent_month(p["name"])),
+                     _won(p["monthly_won"]) if p["monthly_won"] else "—",
+                     price or ("단가 미입력" if p["plan"] == "paid" else "무료"),
+                     f"멈춤 — {stop}" if stop else "돌고 있음"])
+        tones.append("bad" if stop else ("warn" if needs_price(p) else ""))
+    notes = []
+    if unpriced:
+        notes.append(Note(f"단가를 안 적은 유료 AI {len(unpriced)}개: {', '.join(unpriced)}",
+                          "단가가 비어 있으면 쓴 돈이 **0원으로 계산돼 예산 한도가 지켜 주지 못합니다.** "
+                          "그 회사 가격표를 보고 **AI 연결·담당표 → 업무 지시서 고치기** 에 적어 주세요. "
+                          "이 프로그램은 값을 짐작해서 넣지 않습니다.", tone="warn"))
     return Panel(
-        key="result", title=f"가장 최근 답 — {last['provider']} · {last['started']}",
-        intro=f"시킨 일: {last['title'][:120]}",
-        lines=[line for line in last["result"][:6000].splitlines() if line.strip()])
+        key="costs", title="이번 달 AI 별 쓴 돈",
+        intro="쓴 돈 = 주고받은 글 양(토큰) × 사장님이 적은 단가. **실제 청구서와 다를 수 있으니** "
+              "달마다 그 회사 콘솔의 청구 금액과 한 번 맞춰 보세요.",
+        notes=notes,
+        table=Table(headers=["AI", "요금", "부른 횟수", "쓴 돈", "이 AI 월 한도", "단가 (100만 토큰당 원)", "상태"],
+                    rows=rows, tones=tones, numeric=[2, 3, 4]))
+
+
+SHOW_RESULTS = 3
+
+
+def _result_panels(store: Store) -> list[Panel]:
+    done = [r for r in store.runs() if r.get("result")][:SHOW_RESULTS]
+    if not done:
+        return [Panel(key="result", title="받은 답",
+                      intro="아직 받은 답이 없습니다. **명령** 탭에서 한 줄 보내 보세요.")]
+    return [Panel(key=f"result_{r['id']}",
+                  title=("가장 최근 답" if n == 0 else "그 앞의 답") + f" — {r['provider']} · {r['started']}",
+                  intro=f"시킨 일: {r['title'][:120]} · 쓴 돈 {_won(r['cost_won'])} · "
+                        f"글 양 {r['tokens_in']:,} → {r['tokens_out']:,} 토큰",
+                  lines=_body_lines(r["result"]))
+            for n, r in enumerate(done)]
 
 
 def _providers_panel(store: Store) -> Panel:
@@ -328,6 +415,11 @@ def _provider_edit_panel(store: Store) -> Panel:
             Field("instructions", "세부 지시", "textarea", rows=3),
             Field("fallback", "막히면 넘길 AI 이름", "text"),
             Field("daily_limit", "하루 몇 번까지", "text", placeholder="비우면 그대로 · 0 = 제한 없음"),
+            Field("monthly_won", "이 AI 는 월 얼마까지 (원)", "text", placeholder="비우면 그대로 · 0 = 제한 없음"),
+            Field("won_in", "단가 — 입력 100만 토큰당 원", "text", placeholder="비우면 그대로",
+                  help="그 회사 가격표의 값을 원으로 바꿔 적습니다. 달러면 환율을 곱해서."),
+            Field("won_out", "단가 — 출력 100만 토큰당 원", "text", placeholder="비우면 그대로"),
+            Field("won_image", "단가 — 그림 1장당 원", "text", placeholder="비우면 그대로"),
             Field("env_key", "키가 든 환경변수 이름", "text"),
             Field("base_url", "주소 (OpenAI 규격일 때)", "text", placeholder="https://api.x.ai/v1"),
         ],
@@ -363,6 +455,11 @@ def _provider_add_panel() -> Panel:
                   placeholder="표로 답하기. 출처 주소를 꼭 달기."),
             Field("daily_limit", "하루 몇 번까지 (0 = 제한 없음)", "number", default=0),
             Field("monthly_won", "월 얼마까지 (원, 0 = 제한 없음)", "number", default=0),
+            Field("won_in", "단가 — 입력 100만 토큰당 원", "text", placeholder="유료일 때 · 예: 4200",
+                  help="쓴 돈 계산에 씁니다. 그 회사 가격표를 보고 적습니다. **비우면 0원으로 계산돼 "
+                       "예산 한도가 이 AI 를 지켜 주지 못합니다.** 나중에 «업무 지시서 고치기» 에서 넣어도 됩니다."),
+            Field("won_out", "단가 — 출력 100만 토큰당 원", "text", placeholder="유료일 때 · 예: 21000"),
+            Field("won_image", "단가 — 그림 1장당 원", "text", placeholder="그림을 맡길 때만"),
             Field("fallback", "막히면 넘길 AI 이름", "text", placeholder="Claude"),
         ],
         action="do:provider_add", action_label="AI 넣기")
@@ -431,10 +528,11 @@ def _links_panels() -> list[Panel]:
 def _settings_panels(store: Store) -> list[Panel]:
     s = store.settings()
     panels = [Panel(
-        key="settings", title="예산과 표시",
+        key="settings", title="예산과 표시", notes=[_money_note(store)],
         fields=[
             Field("monthly_budget_won", "월 예산 한도 (원)", "number", default=int(s["monthly_budget_won"] or 0),
-                  help="등록한 AI 를 API 키로 부르는 값의 합입니다. 닿으면 돈이 드는 루틴을 멈춥니다(4단계)."),
+                  help="등록한 AI 를 API 키로 부르는 값의 합입니다. 닿으면 **돈이 드는(유료) AI 를 멈추고**, "
+                       "무료 등급 AI 는 계속 돕니다. 0 이면 한도가 없습니다."),
             Field("ai_label", "모든 결과에 «AI 생성» 표시", "boolean", default=s["ai_label"] != "0",
                   help="인공지능기본법(2026.1.22 시행) 표시 의무 때문에 기본으로 켜 둡니다."),
             Field("notify", "알림 받을 곳", "text", default=s["notify"], placeholder="텔레그램 (7단계에서 연결)"),
@@ -485,13 +583,14 @@ def console(program, ctx) -> Console:
                     _routine_add_panel(store), _tick_panel()], admin_only=True),
         Tab(key="approvals", label="승인함", icon="✅", group="일하는 자리",
             intro="AI 가 만든 것을 **사람이 보고** 넘기는 자리입니다.",
-            panels=[with_examples(_approvals_panel(store))]),
+            panels=[with_examples(_approvals_panel(store))]
+            + _body_panels(store.approvals("draft"), "wait")),
         Tab(key="queue", label="발행 대기", icon="📤", group="일하는 자리",
             intro="승인된 것만 모입니다. **올리는 것은 사람(또는 사장님 PC)의 일**입니다.",
-            panels=[_queue_panel(store)]),
+            panels=[_queue_panel(store)] + _body_panels(store.publish_queue(), "queue")),
         Tab(key="runs", label="실행 기록", icon="📜", group="일하는 자리",
             intro="언제·어느 AI 가·얼마를 써서·어떻게 끝났는지.",
-            panels=[with_examples(_runs_panel(store)), _result_panel(store)]),
+            panels=[with_examples(_runs_panel(store)), _cost_panel(store)] + _result_panels(store)),
         Tab(key="providers", label="AI 연결·담당표", icon="🤖", group="연결",
             intro="AI 를 **몇 개든** 등록하고, AI 마다 맡는 일과 세부 지시를 적습니다.",
             panels=[with_examples(_providers_panel(store)), _provider_check_panel(store),
@@ -501,7 +600,7 @@ def console(program, ctx) -> Console:
             intro="명령이 들어오는 문과, PC 로 일을 넘기는 길입니다.",
             panels=_links_panels(), admin_only=True),
         Tab(key="settings", label="설정·예산", icon="💰", group="관리",
-            panels=_settings_panels(store), admin_only=True),
+            panels=_settings_panels(store) + [_cost_panel(store)], admin_only=True),
         Tab(key="stages", label="제작 현황", icon="🧱", group="관리",
             intro="이 프로그램을 어디까지 만들었는지.",
             panels=[_stages_panel()], admin_only=True),
@@ -673,6 +772,7 @@ def _handle(store: Store, action: str, form: dict) -> str:
             instructions=str(form.get("instructions") or ""),
             daily_limit=_int(form, "daily_limit", "하루 한도"),
             monthly_won=_int(form, "monthly_won", "월 한도"),
+            won_in=form.get("won_in"), won_out=form.get("won_out"), won_image=form.get("won_image"),
             fallback=str(form.get("fallback") or ""))
         return f"saved=AI 를 넣었습니다 · 지금 {len(store.providers())}개"
 
@@ -689,20 +789,30 @@ def _handle(store: Store, action: str, form: dict) -> str:
     if action == "provider_edit":
         pid = _pick_id(form.get("provider"))
         changes = {k: str(form.get(k)).strip() for k in
-                   ("model", "tasks", "instructions", "fallback", "env_key", "base_url")
+                   ("model", "tasks", "instructions", "fallback", "env_key", "base_url",
+                    "won_in", "won_out", "won_image")
                    if str(form.get(k) or "").strip()}
         if str(form.get("daily_limit") or "").strip():
             changes["daily_limit"] = _int(form, "daily_limit", "하루 한도")
+        if str(form.get("monthly_won") or "").strip():
+            changes["monthly_won"] = _int(form, "monthly_won", "월 한도")
         if not changes:
             raise StoreError("고칠 칸을 하나 이상 적어 주세요")
         store.update_provider(pid, **changes)
-        return "saved=고쳤습니다 · 연결 확인을 다시 눌러 주세요"
+        return "saved=고쳤습니다" + (" · 연결 확인을 다시 눌러 주세요"
+                                  if set(changes) & {"model", "env_key", "base_url"} else "")
 
     if action == "provider_toggle":
         on = store.toggle_provider(_pick_id(form.get("provider")))
         return "saved=" + ("켰습니다" if on else "껐습니다 · 담당표에서 빠집니다")
 
     if action == "decide":
+        if str(form.get("decision") or "") == REDO:
+            by = str(form.get("by") or "").strip()
+            if not by:
+                raise StoreError("확인한 사람 이름을 적어 주세요")
+            out = runner.redo(store, _pick_id(form.get("item")), str(form.get("note") or ""), by=by)
+            return ("saved=" if out["status"] == "ok" else "error=") + out["message"]
         approve = str(form.get("decision") or "승인") == "승인"
         status = store.decide(_pick_id(form.get("item")), approve=approve,
                               by=str(form.get("by") or ""), note=str(form.get("note") or ""))
