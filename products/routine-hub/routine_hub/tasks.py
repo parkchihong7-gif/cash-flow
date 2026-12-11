@@ -20,6 +20,11 @@ TASKS: list[tuple[str, str]] = [
 ]
 TASK_NAMES = [name for name, _ in TASKS]
 
+#: 루틴 단계에서만 고르는 일. 담당표에 따로 줄을 두지 않고 오른쪽 업무의 담당 AI 가 맡는다.
+WATCH = "변화 확인"
+STEP_ALIAS = {WATCH: "웹사이트 조사"}
+STEP_NAMES = TASK_NAMES + list(STEP_ALIAS)
+
 #: 사람이 보기 전에는 다음 단계로 넘기지 않는 업무. 끌 수 없다(양산형 콘텐츠 정책).
 ALWAYS_REVIEW = {"이미지", "동영상", "글쓰기"}
 

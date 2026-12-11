@@ -158,9 +158,13 @@ def _model(provider: dict) -> str:
     return model
 
 
-def ask(provider: dict, system: str, user: str, *, want_image: bool = False,
+def ask(provider: dict, system: str, user: str, *, want_image: bool = False, search: bool = False,
         max_tokens: int = 4000, transport: Transport | None = None) -> Answer:
-    """한 번 묻고 한 번 답받는다."""
+    """한 번 묻고 한 번 답받는다.
+
+    `search` — 웹 검색을 곁들여 달라는 부탁. **Gemini 규격에서만** 구글 검색 도구를 켠다.
+    스스로 검색하는 AI(퍼플렉시티 등)는 그대로 답하고, 검색이 없는 AI 는 아는 만큼만 답한다.
+    """
     kind, model, base = _kind(provider), _model(provider), _base(provider)
 
     if kind == "anthropic":
@@ -177,6 +181,8 @@ def ask(provider: dict, system: str, user: str, *, want_image: bool = False,
         payload: dict = {"contents": [{"role": "user", "parts": [{"text": user}]}]}
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
+        if search and not want_image:
+            payload["tools"] = [{"google_search": {}}]
         data = _call(provider, "POST", f"{base}/v1beta/models/{model}:generateContent", payload, transport)
         answer = Answer(model=model)
         for cand in data.get("candidates", [])[:1]:

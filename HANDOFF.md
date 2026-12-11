@@ -54,7 +54,12 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   값을 짐작해 넣지 않음), 월 예산·AI 별 월 한도에 닿으면 유료 AI 만 건너뜀(`store.blocked_by_money`). 시험 74개.
   동작 뒤에는 늘 첫 탭으로 돌아가므로(공용 `dashboard/webapp.py` app_do) «골라서 보기» 대신 펼쳐 보이는 쪽을 택함.
   **실제 키로는 아직 못 불러 봄**(이 작업 환경에 키 없음). 동영상은 서버에서 아직 안 만듦.
-  휴대폰 폭에서 실행 기록·AI 표가 가로로 넘침(8단계). 다음은 5단계(웹 명령). 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
+  **5단계 완료(2026-12-11)**: 웹 명령 — `routine_hub/web.py`(공개 페이지만, https 만, robots.txt 준수, 같은 사이트
+  1초 간격, 사설·로컬 주소와 그리로 가는 리다이렉트 차단, 429·503 재시도 없음), `runner.web_command`
+  (읽고 요약·비교 표·표로 뽑기·변화 확인·검색), 명령·루틴 지시에 주소를 적으면 먼저 읽어 넘김, 루틴 단계 «변화 확인»
+  (안 바뀌면 AI 안 부르고 조용히 끝). 답의 마크다운 표는 화면에서 진짜 표로. 시험 102개. 실제 pypi.org 한 곳 읽기 확인.
+  **검색은 Gemini 규격에 `tools: [{google_search: {}}]` 를 붙이는데 실제 키로 확인 못 함** — 키가 생기면 맨 먼저 볼 것.
+  휴대폰 폭에서 명령·실행 기록·AI 표가 가로로 넘침(8단계). 다음은 6단계(Claude 연결 문 MCP). 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.
 
 ## 로컬 화면 시험 (진짜 AI 없이)

@@ -26,7 +26,7 @@ from core.webui import Field, Note, Panel, Table, WebUI                         
 import os                                                                        # noqa: E402
 import threading                                                                 # noqa: E402
 
-from routine_hub import runner, schedule                                         # noqa: E402
+from routine_hub import runner, schedule, web                                        # noqa: E402
 from routine_hub.engines import KINDS                                            # noqa: E402
 from routine_hub.seed import seed                                                # noqa: E402
 from routine_hub.stages import DONE, NOW, STAGES, summary                        # noqa: E402
@@ -34,7 +34,7 @@ from routine_hub.store import (                                                 
     APPROVAL_STATUS, CADENCE, RUN_STATUS, Store, StoreError, needs_price,
 )
 from routine_hub.tasks import (                                                  # noqa: E402
-    ALWAYS_REVIEW, CONNECT, CONNECT_LABEL, PLAN_LABEL, TASK_NAMES, TASKS,
+    ALWAYS_REVIEW, CONNECT, CONNECT_LABEL, PLAN_LABEL, STEP_ALIAS, STEP_NAMES, TASK_NAMES, TASKS, WATCH,
 )
 
 AUTO = "알아서 (담당표대로)"
@@ -88,7 +88,7 @@ def _command_panel(store: Store) -> Panel:
         notes=[Note("보내면 바로 AI 를 부릅니다",
                     "담당 AI 가 막히면(키 없음·한도) 다음 순위로 넘어갑니다. 글·그림은 **승인함**으로, "
                     "그 밖의 답은 **실행 기록**에 남습니다. 답이 올 때까지 화면이 잠시 멈춥니다. "
-                    "주소를 직접 읽어 오는 일은 5단계에서 붙습니다.")],
+                    f"글에 주소(https://…)를 적으면 서버가 먼저 읽어서 AI 에게 넘깁니다({web.MAX_URLS}개까지).")],
         fields=[
             Field("text", "시킬 일", "textarea", rows=3, required=True,
                   placeholder="이 주소 3개를 읽고 차이를 표로 정리해 줘"),
@@ -98,10 +98,55 @@ def _command_panel(store: Store) -> Panel:
         action="do:command", action_label="보내기")
 
 
+WEB_LABELS = list(runner.WEB_MODES.values())
+
+
+def _web_panel(store: Store) -> Panel:
+    names = [p["name"] for p in store.providers(only_enabled=True)]
+    who = store.pick(runner.WEB_TASK)
+    return Panel(
+        key="web", title="웹 명령 — 주소를 읽고 정리하기",
+        intro="주소를 주면 **서버가 페이지를 읽고**, «웹사이트 조사» 담당 AI"
+              + (f"(지금 **{who}**)" if who else "") + " 가 정리합니다. 답은 바로 아래 «받은 답» 에 나옵니다.",
+        notes=([] if who else [Note("«웹사이트 조사» 를 맡은 AI 가 없습니다",
+                                    "**AI 연결·담당표** 에서 맡는 일에 «웹사이트 조사» 를 적은 AI 를 넣어 주세요.",
+                                    tone="bad")])
+        + [Note("읽을 수 있는 것과 없는 것",
+                "**누구나 볼 수 있는 페이지만** 읽습니다. 로그인해야 보이는 곳, 사이트가 자동으로 읽지 말라고 "
+                "해 둔 곳(robots.txt), 화면에서 스크립트로 그리는 페이지는 읽지 못하고 까닭을 알려 드립니다. "
+                "그런 곳은 사장님 PC 의 Aside·확장 프로그램 몫입니다. 같은 사이트는 1초에 한 번만 두드립니다.")],
+        fields=[
+            Field("mode", "무엇을", "select", default=WEB_LABELS[0], options=WEB_LABELS,
+                  help="**읽고 요약** 한 곳을 줄여 줍니다 · **비교 표** 둘 이상을 견줘 표로 · **표로 뽑기** 값·이름 등을 표로 · "
+                       "**변화 확인** 지난번과 달라진 곳만(안 바뀌었으면 AI 를 부르지 않아 돈이 들지 않습니다) · "
+                       "**검색** 주소 없이 찾기(검색이 되는 AI 일 때만)."),
+            Field("urls", f"주소 (한 줄에 하나, {web.MAX_URLS}개까지)", "textarea", rows=3,
+                  placeholder="https://example.com/a\nhttps://example.com/b\nhttps://example.com/c"),
+            Field("ask", "무엇을 볼지 · 찾을 말", "text", placeholder="값, 배송비, 보증 기간"),
+            Field("provider", "맡을 AI", "select", default=AUTO, options=[AUTO] + names),
+        ],
+        action="do:web", action_label="읽고 정리하기")
+
+
+def _pages_panel(store: Store) -> Panel:
+    pages = store.pages()
+    rows = [[p["title"] or "—", p["url"], p["first_seen"] or "", p["checked"] or "", p["changed"] or "아직 없음"]
+            for p in pages]
+    return Panel(
+        key="pages", title=f"지켜보는 주소 {len(rows)}곳",
+        intro="«변화 확인» 으로 한 번이라도 읽은 주소입니다. 처음 읽을 때 기준으로 저장하고, 다음부터 견줍니다. "
+              f"날마다 보게 하려면 **루틴** 에서 단계 업무를 «{WATCH}» 로 고르고 지시 칸에 주소를 적으세요.",
+        table=Table(headers=["제목", "주소", "처음 본 때", "마지막으로 본 때", "마지막으로 바뀐 때"], rows=rows),
+        fields=[Field("url", "목록에서 빼기", "select",
+                      options=[p["url"] for p in pages] or ["— 지켜보는 주소가 없습니다 —"])],
+        action="do:page_forget", action_label="빼기")
+
+
 def _steps_text(routine: dict, table: dict[str, list[str]]) -> str:
     parts = []
     for step in routine["step_list"]:
-        who = step.get("provider") or (table.get(step["task"]) or ["담당 없음"])[0]
+        who = step.get("provider") or (table.get(STEP_ALIAS.get(step["task"], step["task"]))
+                                       or ["담당 없음"])[0]
         parts.append(f"{step['task']}({who})")
     return " → ".join(parts)
 
@@ -163,7 +208,7 @@ def _routine_add_panel(store: Store) -> Panel:
         f"step{n}_ai", f"{n}단계 담당", "select", default=AUTO, options=[AUTO] + names)
     task_field = lambda n, default="": Field(  # noqa: E731
         f"task{n}", f"{n}단계 업무", "select", default=default or "— 없음 —",
-        options=["— 없음 —"] + TASK_NAMES)
+        options=["— 없음 —"] + STEP_NAMES)
     return Panel(
         key="routine_add", title="+ 새 루틴",
         intro="① 이름 ② 언제 ③ 무엇을(단계마다) ④ 결과를 어디로. 넣은 만큼 표에 늘어납니다.",
@@ -175,7 +220,9 @@ def _routine_add_panel(store: Store) -> Panel:
                        "손으로는 비웁니다."),
             task_field(1, TASK_NAMES[1]),
             who_field(1),
-            Field("prompt1", "1단계 지시", "textarea", rows=2, placeholder="오늘 주제의 최근 소식 3가지"),
+            Field("prompt1", "1단계 지시", "textarea", rows=2, placeholder="오늘 주제의 최근 소식 3가지",
+                  help=f"지시에 주소(https://…)를 적으면 **먼저 읽어서** AI 에게 넘깁니다({web.MAX_URLS}개까지). "
+                       f"업무를 **{WATCH}** 로 고르면 적은 주소가 지난번과 달라졌을 때만 뒤 단계가 돕니다."),
             task_field(2),
             who_field(2),
             Field("prompt2", "2단계 지시", "textarea", rows=2,
@@ -234,6 +281,28 @@ def _approvals_panel(store: Store) -> Panel:
         action="do:decide", action_label="처리")
 
 
+def _cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _answer(text: str) -> dict:
+    """AI 의 답에 마크다운 표가 있으면 **진짜 표**로 보이게 가른다. → Panel 에 넘길 lines·table.
+
+    첫 표 하나만 표로 그리고, 나머지 글은 줄글로 둔다.
+    """
+    lines = _body_lines(text)
+    for n in range(len(lines) - 1):
+        head, rule = lines[n], lines[n + 1]
+        if head.count("|") >= 2 and set(rule.replace(" ", "")) <= set("|-:") and "-" in rule:
+            end = n + 2
+            while end < len(lines) and lines[end].count("|") >= 2:
+                end += 1
+            headers = _cells(head)
+            rows = [(_cells(row) + [""] * len(headers))[:len(headers)] for row in lines[n + 2:end]]
+            return {"lines": lines[:n] + lines[end:], "table": Table(headers=headers, rows=rows)}
+    return {"lines": lines}
+
+
 SHOW_BODIES = 5
 
 
@@ -247,7 +316,7 @@ def _body_panels(rows: list[dict], kind: str) -> list[Panel]:
         if kind == "queue":
             made += f" · 승인: {a['approved_by']} ({a['decided'] or ''})"
         panels.append(Panel(key=f"{kind}_body_{a['id']}", title=f"{a['id']}번 — {a['title']}",
-                            intro=made, lines=_body_lines(a["body"])))
+                            intro=made, **_answer(a["body"])))
     if len(rows) > SHOW_BODIES:
         panels.append(Panel(key=f"{kind}_more", title=f"그 밖에 {len(rows) - SHOW_BODIES}건",
                             intro="위의 것을 처리하면 다음 것이 차례로 보입니다."))
@@ -343,8 +412,8 @@ def _cost_panel(store: Store) -> Panel:
 SHOW_RESULTS = 3
 
 
-def _result_panels(store: Store) -> list[Panel]:
-    done = [r for r in store.runs() if r.get("result")][:SHOW_RESULTS]
+def _result_panels(store: Store, count: int = SHOW_RESULTS) -> list[Panel]:
+    done = [r for r in store.runs() if r.get("result") and not r["example"]][:count]
     if not done:
         return [Panel(key="result", title="받은 답",
                       intro="아직 받은 답이 없습니다. **명령** 탭에서 한 줄 보내 보세요.")]
@@ -352,7 +421,7 @@ def _result_panels(store: Store) -> list[Panel]:
                   title=("가장 최근 답" if n == 0 else "그 앞의 답") + f" — {r['provider']} · {r['started']}",
                   intro=f"시킨 일: {r['title'][:120]} · 쓴 돈 {_won(r['cost_won'])} · "
                         f"글 양 {r['tokens_in']:,} → {r['tokens_out']:,} 토큰",
-                  lines=_body_lines(r["result"]))
+                  **_answer(r["result"]))
             for n, r in enumerate(done)]
 
 
@@ -576,7 +645,8 @@ def console(program, ctx) -> Console:
     tabs = [
         Tab(key="command", label="명령", icon="💬", group="일하는 자리",
             intro="한 줄로 바로 시킵니다. 되풀이할 일이면 **루틴**으로 넣으세요.",
-            panels=[_command_panel(store)], admin_only=True),
+            panels=[_command_panel(store), _web_panel(store)] + _result_panels(store, 1)
+            + [_pages_panel(store)], admin_only=True),
         Tab(key="routines", label="루틴", icon="⏰", group="일하는 자리",
             intro="정한 때에 되풀이하는 일입니다. **몇 개든 넣을 수 있습니다.**",
             panels=[with_examples(_routines_panel(store)), _routine_do_panel(store),
@@ -724,13 +794,27 @@ def _handle(store: Store, action: str, form: dict) -> str:
         out = runner.run_command(store, text, task, "" if chosen == AUTO else chosen)
         return ("error=" if out["status"] == "failed" else "saved=") + out["message"]
 
+    if action == "web":
+        mode = {v: k for k, v in runner.WEB_MODES.items()}.get(str(form.get("mode") or ""), "")
+        chosen = str(form.get("provider") or AUTO)
+        out = runner.web_command(store, mode, str(form.get("urls") or ""), str(form.get("ask") or ""),
+                                 "" if chosen == AUTO else chosen)
+        return ("error=" if out["status"] == "failed" else "saved=") + out["message"]
+
+    if action == "page_forget":
+        store.forget_page(str(form.get("url") or ""))
+        return "saved=지켜보는 목록에서 뺐습니다"
+
     if action == "routine_add":
         cadence = {v: k for k, v in CADENCE.items()}.get(str(form.get("cadence") or ""), "daily")
         names = {p["name"] for p in store.providers()}
         steps = [{"task": str(form.get(f"task{n}") or ""), "prompt": str(form.get(f"prompt{n}") or "").strip(),
                   "provider": who if (who := str(form.get(f"step{n}_ai") or "")) in names else ""}
                  for n in (1, 2, 3)]
-        steps = [s for s in steps if s["task"] in TASK_NAMES]
+        steps = [s for s in steps if s["task"] in STEP_NAMES]
+        for s in steps:
+            if s["task"] == WATCH and not web.find_urls(s["prompt"]):
+                raise StoreError(f"«{WATCH}» 단계의 지시 칸에 지켜볼 주소를 적어 주세요 (https:// 로 시작)")
         store.add_routine(str(form.get("name") or ""), cadence=cadence, at=str(form.get("at") or ""),
                           steps=steps, deliver=str(form.get("deliver") or ""),
                           needs_approval=_on(form.get("needs_approval")))

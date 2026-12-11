@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS approvals(
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS calls(name TEXT, day TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(name, day));
 CREATE TABLE IF NOT EXISTS slots(routine_id INTEGER, slot TEXT, PRIMARY KEY(routine_id, slot));
+CREATE TABLE IF NOT EXISTS pages(
+  url TEXT PRIMARY KEY, title TEXT DEFAULT '', digest TEXT DEFAULT '', body TEXT DEFAULT '',
+  first_seen TEXT, checked TEXT, changed TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS costs(name TEXT, month TEXT, won REAL DEFAULT 0, PRIMARY KEY(name, month));
 """
 
@@ -383,6 +386,35 @@ class Store:
         if not rows:
             raise StoreError("그 번호의 기록이 없습니다")
         return rows[0]
+
+    # ───────────────────────────────────────────── 지켜보는 주소
+    def page(self, url: str) -> dict | None:
+        rows = self._rows("SELECT * FROM pages WHERE url=?", url)
+        return rows[0] if rows else None
+
+    def pages(self) -> list[dict]:
+        return self._rows("SELECT url,title,first_seen,checked,changed FROM pages ORDER BY checked DESC")
+
+    def save_page(self, url: str, title: str, body: str, digest: str) -> tuple[str, str]:
+        """읽은 것을 지난번 것과 견주고 새것으로 바꿔 둔다. → («new»|«same»|«changed», 지난번 글)"""
+        old = self.page(url)
+        now = _now()
+        with self._db() as db:
+            if old is None:
+                db.execute("INSERT INTO pages(url,title,digest,body,first_seen,checked) VALUES(?,?,?,?,?,?)",
+                           (url, title, digest, body, now, now))
+                return "new", ""
+            if old["digest"] == digest:
+                db.execute("UPDATE pages SET checked=? WHERE url=?", (now, url))
+                return "same", old["body"]
+            db.execute("UPDATE pages SET title=?, digest=?, body=?, checked=?, changed=? WHERE url=?",
+                       (title, digest, body, now, now, url))
+            return "changed", old["body"]
+
+    def forget_page(self, url: str) -> None:
+        with self._db() as db:
+            if not db.execute("DELETE FROM pages WHERE url=?", (url,)).rowcount:
+                raise StoreError("그 주소는 지켜보는 목록에 없습니다")
 
     # ───────────────────────────────────────────── 승인함 → 발행 대기
     def add_approval(self, title: str, body: str = "", *, routine_id: int | None = None,

@@ -30,7 +30,7 @@ ROUTINES = [
                 {"task": "이미지", "prompt": "글마다 대표 그림 1장"}],
          deliver="승인함 → 발행 대기"),
     dict(name="경쟁 상품 값 변동 살피기", cadence="daily", at="10:00",
-         steps=[{"task": "단순 정보 확인", "prompt": "정해 둔 주소 5곳의 값이 어제와 다른지"}],
+         steps=[{"task": "변화 확인", "prompt": "https://example.com/product-a\nhttps://example.com/product-b"}],
          deliver="텔레그램", needs_approval=False),
     dict(name="주간 보고서 초안", cadence="weekly", at="월 09:00",
          steps=[{"task": "요약", "prompt": "지난주 구글시트 숫자 요약"},
