@@ -17,9 +17,9 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 
+from . import schedule
 from .tasks import ALWAYS_REVIEW, CONNECT, split_tasks
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -54,11 +54,13 @@ CREATE TABLE IF NOT EXISTS approvals(
   provider TEXT DEFAULT '', status TEXT DEFAULT 'draft', approved_by TEXT DEFAULT '',
   note TEXT DEFAULT '', example INTEGER DEFAULT 0, created TEXT, decided TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS calls(name TEXT, day TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(name, day));
+CREATE TABLE IF NOT EXISTS slots(routine_id INTEGER, slot TEXT, PRIMARY KEY(routine_id, slot));
 """
 
 CADENCE = {"daily": "매일", "weekly": "매주", "hourly": "매시간", "manual": "손으로"}
 RUN_STATUS = {"ok": "성공", "failed": "실패", "waiting": "기다림", "running": "도는 중",
-              "pc": "PC 할 일"}
+              "pc": "PC 할 일", "missed": "놓침"}
 APPROVAL_STATUS = {"draft": "승인 기다림", "approved": "발행 대기",
                    "rejected": "버림", "published": "발행함"}
 #: 나중 단계에서 붙인 칸. 예전 파일을 열어도 깨지지 않게 없으면 더한다.
@@ -73,7 +75,7 @@ MIGRATIONS = [
 ]
 API_KINDS = ("anthropic", "gemini", "openai")
 
-DEFAULT_SETTINGS = {"monthly_budget_won": "50000", "ai_label": "1", "notify": ""}
+DEFAULT_SETTINGS = {"monthly_budget_won": "50000", "ai_label": "1", "notify": "", "last_tick": ""}
 
 
 class StoreError(ValueError):
@@ -81,7 +83,7 @@ class StoreError(ValueError):
 
 
 def _now() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M")
+    return schedule.now().strftime("%Y-%m-%d %H:%M")      # 한국 시각
 
 
 class Store:
@@ -181,9 +183,15 @@ class Store:
 
     def calls_today(self, name: str) -> int:
         """오늘 이 AI 를 부른 횟수(성공한 것). 하루 한도를 지키는 데 쓴다."""
-        today = datetime.now().strftime("%Y-%m-%d")
-        return self._rows("SELECT COUNT(*) AS n FROM runs WHERE provider=? AND status='ok' "
-                          "AND example=0 AND started LIKE ?", name, today + "%")[0]["n"]
+        today = schedule.now().strftime("%Y-%m-%d")
+        return self._rows("SELECT COALESCE(SUM(n),0) AS n FROM calls WHERE name=? AND day=?",
+                          name, today)[0]["n"]
+
+    def count_call(self, name: str) -> None:
+        today = schedule.now().strftime("%Y-%m-%d")
+        with self._db() as db:
+            db.execute("INSERT INTO calls(name,day,n) VALUES(?,?,1) "
+                       "ON CONFLICT(name,day) DO UPDATE SET n=n+1", (name, today))
 
     def providers(self, only_enabled: bool = False) -> list[dict]:
         rows = self._rows("SELECT * FROM providers ORDER BY id")
@@ -218,6 +226,10 @@ class Store:
         steps = [s for s in (steps or []) if (s.get("task") or "").strip()]
         if not steps:
             raise StoreError("무엇을 할지 한 단계 이상 적어 주세요")
+        try:
+            schedule.parse(cadence, at)
+        except schedule.ScheduleError as exc:
+            raise StoreError(str(exc)) from None
         # 글·그림·영상이 든 루틴은 사람 확인을 끌 수 없다.
         if any(s["task"] in ALWAYS_REVIEW for s in steps):
             needs_approval = True
@@ -237,6 +249,50 @@ class Store:
 
     def toggle_routine(self, routine_id: int) -> bool:
         return self._toggle("routines", routine_id)
+
+    def routine(self, routine_id: int) -> dict:
+        for row in self.routines():
+            if row["id"] == routine_id:
+                return row
+        raise StoreError("그 번호의 루틴이 없습니다")
+
+    def delete_routine(self, routine_id: int) -> str:
+        """루틴만 지운다. 지난 실행 기록과 승인함은 남긴다."""
+        name = self.routine(routine_id)["name"]
+        with self._db() as db:
+            db.execute("DELETE FROM routines WHERE id=?", (routine_id,))
+            db.execute("DELETE FROM slots WHERE routine_id=?", (routine_id,))
+        return name
+
+    def claim_slot(self, routine_id: int, slot: str) -> bool:
+        """이 때(slot)를 내가 맡는다. 이미 누가 맡았으면 False — 두 번 도는 것을 막는 자물쇠."""
+        with self._db() as db:
+            return db.execute("INSERT OR IGNORE INTO slots(routine_id,slot) VALUES(?,?)",
+                              (routine_id, slot)).rowcount == 1
+
+    def last_run(self, routine_id: int) -> dict | None:
+        rows = self._rows("SELECT * FROM runs WHERE routine_id=? AND example=0 ORDER BY id DESC LIMIT 1",
+                          routine_id)
+        return rows[0] if rows else None
+
+    def is_running(self, routine_id: int, within_minutes: int = 30) -> bool:
+        last = self.last_run(routine_id)
+        if not last or last["status"] != "running":
+            return False
+        try:
+            began = schedule.datetime.strptime(last["started"], "%Y-%m-%d %H:%M")
+        except ValueError:
+            return False
+        return (schedule.now() - began).total_seconds() < within_minutes * 60
+
+    def finish_run(self, run_id: int, **changes) -> None:
+        allowed = {"status", "seconds", "provider", "note", "result", "tokens_in", "tokens_out", "cost_won"}
+        clean = {k: v for k, v in changes.items() if k in allowed}
+        if "note" in clean:
+            clean["note"] = str(clean["note"])[:500]
+        with self._db() as db:
+            db.execute(f"UPDATE runs SET {', '.join(k + '=?' for k in clean)} WHERE id=?",
+                       (*clean.values(), run_id))
 
     def _toggle(self, table: str, row_id: int) -> bool:
         with self._db() as db:

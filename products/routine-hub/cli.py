@@ -3,8 +3,10 @@
     python cli.py status           지금 등록된 AI·루틴·승인함 요약
     python cli.py status --demo    예시 값으로 (저장소를 건드리지 않습니다)
     python cli.py stages           제작 단계표
+    python cli.py tick             돌 차례인 루틴을 지금 한 번 확인하고 돌립니다
+    python cli.py tick --loop      1분마다 깨웁니다 (서버에 켜 두는 것)
+    python cli.py run 3            3번 루틴을 지금 한 번 돌립니다
 
-루틴을 제때 돌리는 명령은 3단계에서 붙습니다.
 """
 
 from __future__ import annotations
@@ -17,9 +19,10 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
+from routine_hub import runner               # noqa: E402
 from routine_hub.seed import seed            # noqa: E402
 from routine_hub.stages import STAGES, summary  # noqa: E402
-from routine_hub.store import CADENCE, Store    # noqa: E402
+from routine_hub.store import CADENCE, Store, StoreError  # noqa: E402
 from routine_hub.tasks import TASKS             # noqa: E402
 
 
@@ -51,7 +54,7 @@ def _print_status(store: Store, demo: bool = False) -> int:
         print(f"  [{'켜짐' if r['enabled'] else '꺼짐'}] {r['name']} · {CADENCE[r['cadence']]} {r['at']} · {steps}")
     if not store.routines():
         print("  (없음)")
-    print("\n명령 한 줄은 화면에서 바로 실행됩니다. 루틴 예약 실행은 3단계에서 붙습니다.")
+    print(f"\n마지막으로 깨운 때: {store.settings().get('last_tick') or '아직 없음'}")
     # 담당 없는 업무가 있으면 «주의»(2). 결과는 나왔고 볼 것이 있다는 뜻이다.
     return 2 if missing else 0
 
@@ -65,6 +68,30 @@ def cmd_stages(_args) -> int:
     return 0
 
 
+def cmd_tick(args) -> int:
+    import time
+    store = Store()
+    while True:
+        done = runner.tick(store)
+        for item in done:
+            print(item["message"], flush=True)
+        if not args.loop:
+            if not done:
+                print("지금 돌 차례인 루틴이 없습니다")
+            return 1 if any(d["status"] == "failed" for d in done) else 0
+        time.sleep(60 - time.time() % 60)        # 다음 분의 0초에 맞춘다
+
+
+def cmd_run(args) -> int:
+    try:
+        out = runner.run_routine(Store(), args.routine_id, source="명령줄")
+    except StoreError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(out["message"])
+    return 0 if out["status"] in ("ok", "pc") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AI 루틴 대시보드")
     sub = parser.add_subparsers(dest="cmd")
@@ -72,6 +99,12 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("--demo", action="store_true", help="예시 값으로 봅니다")
     status.set_defaults(func=cmd_status)
     sub.add_parser("stages", help="제작 단계표").set_defaults(func=cmd_stages)
+    tick = sub.add_parser("tick", help="돌 차례인 루틴을 돌립니다")
+    tick.add_argument("--loop", action="store_true", help="1분마다 되풀이")
+    tick.set_defaults(func=cmd_tick)
+    run = sub.add_parser("run", help="루틴 하나를 지금 돌립니다")
+    run.add_argument("routine_id", type=int)
+    run.set_defaults(func=cmd_run)
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()

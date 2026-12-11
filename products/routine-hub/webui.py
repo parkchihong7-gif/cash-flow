@@ -7,7 +7,7 @@
 * 글·그림·영상이 든 루틴은 **승인함을 거치게** 한다 (끌 수 없다)
 * **발행 대기에는 승인된 것만** 보인다. 올리는 일은 이 프로그램이 하지 않는다
 
-2단계부터 명령 한 줄은 실제로 AI 를 부른다. 루틴을 제때 돌리는 것은 3단계다.
+명령 한 줄과 루틴이 실제로 AI 를 부른다. 루틴은 1분마다 오는 «깨우기» 신호로 돈다.
 화면 곳곳의 «아직» 표시는 `routine_hub/stages.py` 의 단계표를 따라 사라진다.
 """
 
@@ -23,7 +23,10 @@ if str(BASE_DIR) not in sys.path:
 from core.console import Console, FileLoc, ManualTask, Stat, Tab, Todo, Trouble  # noqa: E402
 from core.webui import Field, Note, Panel, Table, WebUI                          # noqa: E402
 
-from routine_hub import runner                                                   # noqa: E402
+import os                                                                        # noqa: E402
+import threading                                                                 # noqa: E402
+
+from routine_hub import runner, schedule                                         # noqa: E402
 from routine_hub.engines import KINDS                                            # noqa: E402
 from routine_hub.seed import seed                                                # noqa: E402
 from routine_hub.stages import DONE, NOW, STAGES, summary                        # noqa: E402
@@ -34,7 +37,6 @@ from routine_hub.tasks import (                                                 
     ALWAYS_REVIEW, CONNECT, CONNECT_LABEL, PLAN_LABEL, TASK_NAMES, TASKS,
 )
 
-NOT_YET = "**아직 실제로 돌지는 않습니다.** 지금은 저장까지 됩니다"
 AUTO = "알아서 (담당표대로)"
 
 
@@ -98,22 +100,55 @@ def _routines_panel(store: Store) -> Panel:
     for r in store.routines():
         when = f"{CADENCE.get(r['cadence'], r['cadence'])} {r['at']}".strip()
         steps = _steps_text(r, table)
+        last = store.last_run(r["id"])
+        if r["example"]:
+            coming, state = "예시 — 돌지 않음", "예시"
+        elif not r["enabled"]:
+            coming, state = "—", "꺼짐"
+        else:
+            coming = schedule.label(schedule.next_time(r["cadence"], r["at"])) if r["cadence"] != "manual" else "손으로"
+            state = "켜짐"
+        last_text = f"{last['started'][5:]} {RUN_STATUS.get(last['status'], last['status'])}" if last else "아직"
         rows.append([str(r["id"]), r["name"] + (" (예시)" if r["example"] else ""), when, steps,
-                     "사람 확인" if r["needs_approval"] else "바로 전달",
-                     "켜짐" if r["enabled"] else "꺼짐"])
-        tones.append("bad" if "담당 없음" in steps else ("" if r["enabled"] else "warn"))
+                     "사람 확인" if r["needs_approval"] else "바로 전달", coming, last_text, state])
+        failed = bool(last and last["status"] == "failed")
+        tones.append("bad" if "담당 없음" in steps or failed else ("" if r["enabled"] else "warn"))
     return Panel(
         key="routines", title=f"루틴 {len(rows)}개 — 개수 제한 없음",
-        notes=[Note("3단계에서 제때 돌기 시작합니다", NOT_YET + ".", tone="warn")]
+        notes=_wake_notes(store)
         + ([Note("담당 AI 가 없는 단계가 있습니다",
-                 "빨간 줄을 보세요. **AI 연결·담당표** 탭에서 그 업무를 맡을 AI 를 정해야 돕니다.",
-                 tone="bad")] if "bad" in tones else []),
-        table=Table(headers=["번호", "이름", "언제", "단계(담당)", "결과 처리", "상태"],
+                 "**AI 연결·담당표** 탭에서 그 업무를 맡을 AI 를 정해야 돕니다.",
+                 tone="bad")] if any("담당 없음" in row[3] for row in rows) else []),
+        table=Table(headers=["번호", "이름", "언제", "단계(담당)", "결과 처리", "다음 차례", "마지막", "상태"],
                     rows=rows, tones=tones,
                     note="단계는 왼쪽부터 차례로 돕니다. 괄호 안이 그 단계를 맡는 AI 입니다."))
 
 
-def _routine_add_panel() -> Panel:
+def _wake_notes(store: Store) -> list[Note]:
+    """깨우는 신호가 살아 있는지. 루틴이 조용히 안 도는 것이 이 프로그램에서 가장 나쁜 고장이다."""
+    last = store.settings().get("last_tick") or ""
+    live = [r for r in store.routines() if r["enabled"] and not r["example"] and r["cadence"] != "manual"]
+    if not last:
+        return [Note("아직 한 번도 깨운 적이 없습니다",
+                     "예약 루틴은 **1분마다 깨워 주는 신호**가 있어야 돕니다. 서버에서 "
+                     "`python cli.py tick --loop` 를 켜 두거나, 클라우드 예약기가 깨우게 합니다(8단계에서 연결). "
+                     "그 전에는 아래 **루틴 다루기 → 지금 돌리기** 로 돌려 볼 수 있습니다.", tone="warn")]
+    try:
+        gap = (schedule.now() - schedule.datetime.strptime(last, "%Y-%m-%d %H:%M")).total_seconds() / 60
+    except ValueError:
+        gap = 0
+    if live and gap > 5:
+        return [Note(f"깨우는 신호가 {gap:.0f}분째 없습니다",
+                     f"마지막 {last}. 예약 루틴 {len(live)}개가 돌지 못하고 있습니다. "
+                     "서버의 깨우기(`python cli.py tick --loop`)가 살아 있는지 보세요.", tone="bad")]
+    return [Note(f"마지막으로 깨운 때 {last} (한국 시각)",
+                 "1분마다 깨워, 돌 차례인 루틴만 돌립니다. 같은 때를 두 번 돌리지 않습니다.", tone="ok")]
+
+
+def _routine_add_panel(store: Store) -> Panel:
+    names = [p["name"] for p in store.providers(only_enabled=True)]
+    who_field = lambda n: Field(  # noqa: E731
+        f"step{n}_ai", f"{n}단계 담당", "select", default=AUTO, options=[AUTO] + names)
     task_field = lambda n, default="": Field(  # noqa: E731
         f"task{n}", f"{n}단계 업무", "select", default=default or "— 없음 —",
         options=["— 없음 —"] + TASK_NAMES)
@@ -123,13 +158,18 @@ def _routine_add_panel() -> Panel:
         fields=[
             Field("name", "① 이름", "text", required=True, placeholder="아침 소식 정리"),
             Field("cadence", "② 얼마나 자주", "select", default="매일", options=list(CADENCE.values())),
-            Field("at", "② 시각", "text", placeholder="08:00, 13:00  (여러 번이면 쉼표)",
-                  help="매주면 «월 09:00» 처럼 요일을 앞에 적습니다."),
+            Field("at", "② 시각 (한국 시각)", "text", placeholder="08:00, 13:00  (여러 번이면 쉼표)",
+                  help="매주는 «월 09:00, 목 18:30» 처럼 요일을 앞에. 매시간은 몇 분인지(«30»), 비우면 정각. "
+                       "손으로는 비웁니다."),
             task_field(1, TASK_NAMES[1]),
+            who_field(1),
             Field("prompt1", "1단계 지시", "textarea", rows=2, placeholder="오늘 주제의 최근 소식 3가지"),
             task_field(2),
-            Field("prompt2", "2단계 지시", "textarea", rows=2),
+            who_field(2),
+            Field("prompt2", "2단계 지시", "textarea", rows=2,
+                  help="앞 단계의 결과가 자동으로 함께 넘어갑니다."),
             task_field(3),
+            who_field(3),
             Field("prompt3", "3단계 지시", "textarea", rows=2),
             Field("deliver", "④ 결과를 어디로", "select", default="승인함",
                   options=["승인함", "승인함 → 발행 대기", "텔레그램", "메일", "구글시트", "노션"]),
@@ -139,12 +179,23 @@ def _routine_add_panel() -> Panel:
         action="do:routine_add", action_label="루틴 넣기")
 
 
-def _routine_toggle_panel(store: Store) -> Panel:
+def _routine_do_panel(store: Store) -> Panel:
     options = [f"{r['id']} — {r['name']} ({'켜짐' if r['enabled'] else '꺼짐'})" for r in store.routines()]
     return Panel(
-        key="routine_toggle", title="켜고 끄기",
-        fields=[Field("routine", "어느 루틴", "select", options=options or ["— 루틴이 없습니다 —"])],
-        action="do:routine_toggle", action_label="켬 ↔ 끔")
+        key="routine_do", title="루틴 다루기",
+        intro="**지금 돌리기**는 시각과 상관없이 한 번 돌립니다. 뒤에서 돌고, 끝나면 실행 기록에 나옵니다.",
+        fields=[Field("routine", "어느 루틴", "select", options=options or ["— 루틴이 없습니다 —"]),
+                Field("what", "무엇을", "select", default="지금 돌리기",
+                      options=["지금 돌리기", "켬 ↔ 끔", "지우기"],
+                      help="지워도 지난 실행 기록과 승인함은 남습니다.")],
+        action="do:routine_do", action_label="하기")
+
+
+def _tick_panel() -> Panel:
+    return Panel(
+        key="tick", title="지금 한 번 깨우기",
+        intro="돌 차례인 루틴이 있는지 지금 확인합니다. 서버의 깨우기가 하는 일을 손으로 한 번 하는 것입니다.",
+        action="do:tick", action_label="깨우기")
 
 
 def _approvals_panel(store: Store) -> Panel:
@@ -430,8 +481,8 @@ def console(program, ctx) -> Console:
             panels=[_command_panel(store)], admin_only=True),
         Tab(key="routines", label="루틴", icon="⏰", group="일하는 자리",
             intro="정한 때에 되풀이하는 일입니다. **몇 개든 넣을 수 있습니다.**",
-            panels=[with_examples(_routines_panel(store)), _routine_add_panel(),
-                    _routine_toggle_panel(store)], admin_only=True),
+            panels=[with_examples(_routines_panel(store)), _routine_do_panel(store),
+                    _routine_add_panel(store), _tick_panel()], admin_only=True),
         Tab(key="approvals", label="승인함", icon="✅", group="일하는 자리",
             intro="AI 가 만든 것을 **사람이 보고** 넘기는 자리입니다.",
             panels=[with_examples(_approvals_panel(store))]),
@@ -505,8 +556,10 @@ def console(program, ctx) -> Console:
                 someday="같은 회사의 API 키를 받으면 서버가 직접 합니다."),
         ],
         troubles=[
-            Trouble("루틴이 제때 안 돈다", "예약 실행은 3단계에서 붙습니다. **제작 현황** 탭에서 3단계가 "
-                    "«완료» 인지 보세요."),
+            Trouble("루틴이 제때 안 돈다", "**루틴** 탭 맨 위의 «마지막으로 깨운 때» 를 보세요. 오래됐으면 서버의 "
+                    "깨우기(`python cli.py tick --loop`)가 멈춘 것입니다. 루틴이 꺼져 있거나 예시 루틴인지도 보세요."),
+            Trouble("실행 기록에 «놓침» 이 있다", "서버가 꺼져 있던 동안 지나간 때입니다. 밀린 것을 몰아서 돌리지 "
+                    "않고, 가장 최근 것 하나만(6시간 안) 돌립니다."),
             Trouble("연결 확인이 «서버에 … 이 없습니다» 라고 한다", "그 이름의 환경변수가 서버에 없습니다. "
                     "서버 비밀 저장소에 키를 넣고 서버를 다시 띄운 뒤 눌러 보세요."),
             Trouble("연결 확인이 «모델이 목록에 없습니다» 라고 한다", "모델 이름이 바뀐 것입니다. 알려 준 목록에서 "
@@ -529,7 +582,7 @@ def console(program, ctx) -> Console:
             FileLoc("업무 낱말", "products/routine-hub/routine_hub/tasks.py"),
         ],
         admin_intro=f"AI **{counts['providers']}개**, 루틴 **{counts['routines']}개**가 등록돼 있습니다. "
-                    f"명령 한 줄은 바로 실행되고, 루틴을 제때 돌리는 것은 다음 단계입니다.",
+                    f"예약 루틴은 서버가 1분마다 깨워 돌립니다.",
         client_intro="AI 가 준비한 것을 **보고 승인**하는 화면입니다. 이 화면에서 글을 올리지는 않습니다.",
         custom=True,
     )
@@ -574,7 +627,9 @@ def _handle(store: Store, action: str, form: dict) -> str:
 
     if action == "routine_add":
         cadence = {v: k for k, v in CADENCE.items()}.get(str(form.get("cadence") or ""), "daily")
-        steps = [{"task": str(form.get(f"task{n}") or ""), "prompt": str(form.get(f"prompt{n}") or "").strip()}
+        names = {p["name"] for p in store.providers()}
+        steps = [{"task": str(form.get(f"task{n}") or ""), "prompt": str(form.get(f"prompt{n}") or "").strip(),
+                  "provider": who if (who := str(form.get(f"step{n}_ai") or "")) in names else ""}
                  for n in (1, 2, 3)]
         steps = [s for s in steps if s["task"] in TASK_NAMES]
         store.add_routine(str(form.get("name") or ""), cadence=cadence, at=str(form.get("at") or ""),
@@ -582,9 +637,29 @@ def _handle(store: Store, action: str, form: dict) -> str:
                           needs_approval=_on(form.get("needs_approval")))
         return f"saved=루틴을 넣었습니다 · 지금 {len(store.routines())}개"
 
-    if action == "routine_toggle":
-        on = store.toggle_routine(_pick_id(form.get("routine")))
-        return "saved=" + ("켰습니다" if on else "껐습니다")
+    if action == "routine_do":
+        rid = _pick_id(form.get("routine"))
+        what = str(form.get("what") or "")
+        if what == "지우기":
+            return f"saved=«{store.delete_routine(rid)}» 을 지웠습니다 · 지난 기록은 남습니다"
+        if what == "켬 ↔ 끔":
+            return "saved=" + ("켰습니다" if store.toggle_routine(rid) else "껐습니다")
+        routine = store.routine(rid)
+        if store.is_running(rid):
+            raise StoreError(f"«{routine['name']}» 은 이미 도는 중입니다")
+        if os.environ.get("ROUTINE_HUB_SYNC"):
+            out = runner.run_routine(store, rid, source="화면")
+            return ("error=" if out["status"] == "failed" else "saved=") + out["message"]
+        # 여러 단계는 몇 분 걸린다. 화면을 붙잡지 않고 뒤에서 돌린다.
+        threading.Thread(target=runner.run_routine, args=(Store(store.path), rid),
+                         kwargs={"source": "화면"}, daemon=True).start()
+        return f"saved=«{routine['name']}» 을 돌리기 시작했습니다 · 끝나면 실행 기록에 나옵니다"
+
+    if action == "tick":
+        done = runner.tick(store)
+        if not done:
+            return "saved=지금 돌 차례인 루틴이 없습니다"
+        return "saved=" + " / ".join(d["message"] for d in done)
 
     if action == "provider_add":
         connect = {v: k for k, v in CONNECT.items()}.get(str(form.get("connect") or ""), "api")

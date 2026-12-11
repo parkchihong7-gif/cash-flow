@@ -50,7 +50,7 @@ def test_AI_계정을_몇_개든_넣는다(store):
 
 def test_루틴을_몇_개든_넣는다(store):
     for n in range(60):                      # Aside 무료는 3개에서 막힌다
-        store.add_routine(f"루틴 {n}", steps=[{"task": "요약"}], needs_approval=False)
+        store.add_routine(f"루틴 {n}", at="08:00", steps=[{"task": "요약"}], needs_approval=False)
     assert store.counts()["routines_on"] == 60
 
 
@@ -118,12 +118,12 @@ def test_버린_것과_두_번_처리(store):
 
 @pytest.mark.parametrize("task", sorted(ALWAYS_REVIEW))
 def test_글_그림_영상_루틴은_사람_확인을_끌_수_없다(store, task):
-    store.add_routine("r", steps=[{"task": task}], needs_approval=False)
+    store.add_routine("r", cadence="manual", steps=[{"task": task}], needs_approval=False)
     assert store.routines()[0]["needs_approval"] == 1
 
 
 def test_단순_확인_루틴은_끌_수_있다(store):
-    store.add_routine("r", steps=[{"task": "단순 정보 확인"}], needs_approval=False)
+    store.add_routine("r", cadence="manual", steps=[{"task": "단순 정보 확인"}], needs_approval=False)
     assert store.routines()[0]["needs_approval"] == 0
 
 
@@ -362,8 +362,9 @@ def test_그림은_파일로_저장하고_승인함으로(team, tmp_path):
 
 def test_동영상은_아직_서버에서_만들지_않는다고_말한다(team):
     team.add_provider("Grok 영상", env_key="XAI_API_KEY", model="v-1", tasks="동영상")
-    with pytest.raises(StoreError, match="동영상"):
-        runner.run_command(team, "6초 영상", "동영상", transport=Fake())
+    fake = Fake()
+    out = runner.run_command(team, "6초 영상", "동영상", transport=fake)
+    assert out["status"] == "failed" and "동영상" in out["message"] and not fake.calls
 
 
 def test_연결_확인(team):
@@ -424,3 +425,153 @@ def test_화면에서_지시서를_고치고_확인한다(program, monkeypatch):
     con = _console(program)
     runs_tab = next(t for t in con.tabs if t.key == "runs")
     assert any("제미나이 답" in line for p in runs_tab.panels for line in p.lines)
+
+
+# ═════════════════════════════════════════════ 3단계 — 루틴 예약 실행
+from datetime import datetime as dt  # noqa: E402
+
+from routine_hub import schedule  # noqa: E402
+
+
+def test_시각을_읽는다():
+    assert schedule.due("daily", "08:00, 13:00", dt(2026, 12, 11, 7), dt(2026, 12, 11, 23)) == [
+        dt(2026, 12, 11, 8), dt(2026, 12, 11, 13)]
+    assert schedule.due("weekly", "월 09:00", dt(2026, 12, 11), dt(2026, 12, 20)) == [dt(2026, 12, 14, 9)]
+    assert len(schedule.due("hourly", "30", dt(2026, 12, 11, 0), dt(2026, 12, 12, 0))) == 24
+    assert schedule.due("manual", "", dt(2026, 12, 11), dt(2026, 12, 12)) == []
+    assert schedule.due("daily", "08:00", dt(2026, 12, 11, 8), dt(2026, 12, 11, 9)) == []   # 끝점은 한쪽만
+
+
+@pytest.mark.parametrize("cadence,at", [("daily", "8시"), ("daily", ""), ("daily", "25:00"),
+                                        ("weekly", "09:00"), ("weekly", "월요일"), ("hourly", "70")])
+def test_틀린_시각은_넣을_때_막는다(store, cadence, at):
+    with pytest.raises(StoreError):
+        store.add_routine("r", cadence=cadence, at=at, steps=[{"task": "요약"}])
+
+
+@pytest.fixture
+def morning(team):
+    """08:00 에 조사 → 글쓰기 두 단계를 도는 루틴."""
+    team.update_provider(team.providers()[0]["id"], tasks="단순 정보 확인, 요약, 웹사이트 조사")
+    rid = team.add_routine("아침 글", cadence="daily", at="08:00", steps=[
+        {"task": "웹사이트 조사", "prompt": "오늘 소식"}, {"task": "글쓰기", "prompt": "초안"}])
+    return team, rid
+
+
+def test_단계가_차례로_돌고_앞_결과가_넘어간다(morning):
+    store, rid = morning
+    fake = Fake()
+    out = runner.run_routine(store, rid, transport=fake)
+    assert out["status"] == "ok"
+    second = fake.calls[-1][3]["messages"][0]["content"]          # 2단계(Claude)가 받은 것
+    assert "초안" in second and "제미나이 답" in second
+    run = store.runs()[0]
+    assert run["provider"] == "Gemini → Claude" and run["status"] == "ok" and run["source"] == "예약"
+    assert "1단계" in run["result"] and "2단계" in run["result"]
+    waiting = store.approvals("draft")
+    assert len(waiting) == 1 and waiting[0]["routine_id"] == rid   # 글이 든 루틴은 승인함으로
+    assert store.publish_queue() == []
+
+
+def test_한_단계가_막히면_거기서_멈춘다(morning):
+    store, rid = morning
+    fake = Fake({"generateContent": (500, "x"), "/v1/messages": (500, "x")})
+    out = runner.run_routine(store, rid, transport=fake)
+    assert out["status"] == "failed" and "1단계" in out["message"]
+    assert store.approvals("draft") == []
+    assert store.runs()[0]["status"] == "failed"                  # «도는 중» 으로 남지 않는다
+
+
+def test_깨우기는_제때_한_번만_돌린다(morning):
+    store, rid = morning
+    fake = Fake()
+    assert runner.tick(store, at=dt(2026, 12, 11, 7, 59), transport=fake) == []     # 처음 켠 때
+    assert runner.tick(store, at=dt(2026, 12, 11, 8, 0), transport=fake)[0]["status"] == "ok"
+    assert runner.tick(store, at=dt(2026, 12, 11, 8, 0), transport=fake) == []      # 신호가 겹쳐 와도
+    assert runner.tick(store, at=dt(2026, 12, 11, 8, 1), transport=fake) == []
+    assert len(store.approvals("draft")) == 1
+    assert len(runner.tick(store, at=dt(2026, 12, 12, 8, 0), transport=fake)) == 1  # 다음 날 다시
+
+
+def test_꺼둔_루틴과_예시_루틴은_돌지_않는다(morning):
+    store, rid = morning
+    store.add_routine("예시", cadence="daily", at="08:00", steps=[{"task": "요약"}], example=True)
+    store.toggle_routine(rid)
+    runner.tick(store, at=dt(2026, 12, 11, 7, 59))
+    assert runner.tick(store, at=dt(2026, 12, 11, 8, 0), transport=Fake()) == []
+
+
+def test_밀린_것을_몰아_돌리지_않는다(morning):
+    store, rid = morning
+    store.add_routine("매시간", cadence="hourly", at="", steps=[{"task": "요약"}], needs_approval=False)
+    fake = Fake()
+    runner.tick(store, at=dt(2026, 12, 11, 7, 0), transport=fake)
+    done = runner.tick(store, at=dt(2026, 12, 11, 12, 5), transport=fake)   # 5시간 꺼져 있었다
+    assert len(done) == 2                                                    # 루틴마다 가장 최근 것 하나씩
+    statuses = [r["status"] for r in store.runs() if r["title"] == "매시간"]
+    assert statuses.count("ok") == 2 and statuses.count("missed") == 4      # 07:00·12:00 은 돌고 8~11시는 놓침
+
+    runner.tick(store, at=dt(2026, 12, 13, 9, 0), transport=fake)           # 하루 넘게 꺼져 있었다
+    last = store.last_run(rid)
+    assert last["status"] == "ok" and last["started"] != ""                 # 08:00 은 1시간 전 — 돈다
+    store2_runs = [r for r in store.runs(200) if r["routine_id"] == rid]
+    assert [r["status"] for r in store2_runs].count("missed") == 1          # 12일 것은 놓침으로만 적는다
+
+
+def test_너무_늦은_것은_돌리지_않는다(morning):
+    store, rid = morning
+    runner.tick(store, at=dt(2026, 12, 11, 7, 0))
+    assert runner.tick(store, at=dt(2026, 12, 11, 20, 0), transport=Fake()) == []   # 12시간 지남
+    assert store.last_run(rid)["status"] == "missed"
+
+
+def test_이미_도는_루틴은_겹쳐_돌리지_않는다(morning):
+    store, rid = morning
+    store.add_run("아침 글", routine_id=rid, status="running")
+    fake = Fake()
+    assert runner.run_routine(store, rid, transport=fake)["status"] == "skipped" and not fake.calls
+
+
+def test_루틴을_지워도_기록은_남는다(morning):
+    store, rid = morning
+    runner.run_routine(store, rid, transport=Fake())
+    assert store.delete_routine(rid) == "아침 글"
+    assert store.routines() == [] and store.runs() and store.approvals("draft")
+
+
+def test_루틴_안의_하루_한도도_센다(morning):
+    store, rid = morning
+    store.update_provider(store.providers()[0]["id"], daily_limit=1)
+    fake = Fake()
+    runner.run_routine(store, rid, transport=fake)
+    runner.run_routine(store, rid, transport=fake)          # Gemini 는 한도 → «막히면» 의 Claude 가 맡는다
+    last = store.runs()[0]
+    assert last["provider"] == "Claude → Claude" and "한도" in last["note"]
+    assert sum("generateContent" in c[1] for c in fake.calls) == 1
+
+
+def test_화면에서_루틴을_다룬다(program, monkeypatch):
+    monkeypatch.setenv("ROUTINE_HUB_SYNC", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", SECRET)
+    monkeypatch.setattr(engines, "_http", Fake())
+    handle = load_handler(program)
+    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
+    go("provider_edit", provider="2 — Gemini", model="g-1")
+    assert go("routine_add", name="틀린 시각", cadence="매일", at="아침", task1="요약").startswith("error=")
+    assert go("routine_add", name="값 살피기", cadence="매일", at="10:00", task1="단순 정보 확인",
+              step1_ai="Gemini", deliver="텔레그램").startswith("saved=")
+    out = go("routine_do", routine="4 — 값 살피기", what="지금 돌리기")
+    assert out.startswith("saved=") and "끝" in out
+    assert go("tick").startswith("saved=")
+    assert go("routine_do", routine="4 — 값 살피기", what="지우기").startswith("saved=")
+    assert go("routine_do", routine="4 — 값 살피기", what="지우기").startswith("error=")
+    con = _console(program)
+    table = next(t for t in con.tabs if t.key == "routines").panels[0].table
+    assert "다음 차례" in table.headers
+
+
+def test_명령줄_깨우기(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(tmp_path / "cli.db"))
+    cli = load_product_cli("routine-hub")
+    assert cli.main(["tick"]) == 0
+    assert "돌 차례" in capsys.readouterr().out
