@@ -26,7 +26,7 @@ from core.webui import Field, Note, Panel, Table, WebUI                         
 import os                                                                        # noqa: E402
 import threading                                                                 # noqa: E402
 
-from routine_hub import runner, schedule, web                                        # noqa: E402
+from routine_hub import door, runner, schedule, web                                        # noqa: E402
 from routine_hub.engines import KINDS                                            # noqa: E402
 from routine_hub.seed import seed                                                # noqa: E402
 from routine_hub.stages import DONE, NOW, STAGES, summary                        # noqa: E402
@@ -563,14 +563,41 @@ def _assign_panel(store: Store) -> Panel:
         table=Table(headers=["업무", "무엇", "1순위", "막히면"], rows=rows, tones=tones))
 
 
+def _door_panel() -> Panel:
+    can = {"hub_status": "요약 보기", "provider_list": "AI·담당표 보기", "routine_list": "루틴 보기",
+           "routine_add": "루틴 만들기", "routine_switch": "루틴 켜고 끄기", "routine_run": "루틴 지금 돌리기",
+           "command": "명령 한 줄", "web": "웹 명령", "approval_list": "승인 기다리는 것 보기",
+           "publish_queue": "발행 대기 보기", "run_list": "실행 기록 보기"}
+    rows = [[can.get(t["name"], t["name"]), "보기만" if t["annotations"]["readOnlyHint"] else "시키기",
+             f"`{t['name']}`"] for t in door.TOOLS]
+    folder = "products/routine-hub"
+    return Panel(
+        key="door", title=f"Claude 연결 문 — 말로 할 수 있는 일 {len(rows)}가지",
+        intro="Claude 에게 «아침 8시에 소식 정리하는 루틴 만들어 줘», «이번 주 실패한 것 알려 줘» 처럼 말하면 "
+              "Claude 가 아래 일을 대신 합니다. 화면에서 시킨 것과 같은 길을 가므로 **담당표·한도·사람 승인이 그대로** 걸립니다.",
+        notes=[
+            Note("문으로는 못 하게 막아 둔 것",
+                 "**승인·버림**(사람이 화면에서 이름을 적고), 루틴·AI **지우기**, AI 등록·단가·**예산 고치기**, 글 올리기. "
+                 "AI 가 AI 의 글을 승인하면 안전장치가 사라지기 때문입니다.", tone="warn"),
+            Note("① 내 PC 의 Claude 앱 · Claude Code 에 붙이기 (지금 됩니다)",
+                 "Claude 설정의 MCP 서버(커넥터)에 **명령** `python`, **인수** `cli.py mcp`, "
+                 f"**작업 폴더** 이 저장소의 `{folder}` 를 넣습니다. Claude Code 라면 그 폴더에서 "
+                 "`claude mcp add routine-hub -- python cli.py mcp`. PC 가 켜져 있을 때만 붙습니다."),
+            Note("② 웹 주소로 붙이기 — claude.ai 대화창 · Duet (8단계에서 클라우드에 올린 뒤)",
+                 "서버에 `ROUTINE_HUB_MCP_TOKEN`(24자 이상의 열쇠)을 넣고 `python cli.py mcp --http` 를 켜면 "
+                 "`https://<서버>/mcp/<열쇠>` 가 문 주소입니다. 이 주소를 Claude 설정 → 커넥터 → «맞춤 커넥터 추가» 에 "
+                 "넣습니다. **주소 자체가 열쇠**이니 채팅·문서에 붙여 넣지 마세요. "
+                 "claude.ai·Duet 에서 실제로 붙는지는 클라우드에 올린 뒤 사장님 계정으로 확인해야 합니다.",
+                 tone="warn"),
+        ],
+        table=Table(headers=["할 수 있는 일", "종류", "도구 이름"], rows=rows))
+
+
 def _links_panels() -> list[Panel]:
     return [
+        _door_panel(),
         Panel(key="link_claude", title="Claude · Claude Duet", tone="",
               notes=[
-                  Note("6단계에서 연결됩니다",
-                       "대시보드가 «Claude 연결 문» 을 엽니다. 그 주소를 Claude 설정의 «연결된 앱» 에 "
-                       "한 번 넣으면 Claude 대화창과 Duet 이 함께 붙어, **말로** 루틴을 보고·만들고·돌립니다.",
-                       tone="warn"),
                   Note("Duet 은 선택입니다 — 말로 시키는 창구로만",
                        "루틴을 실제로 돌리는 일과 제때 깨우는 일은 이 서버가 합니다. Duet 에게는 "
                        "«루틴 3개 만들어 줘», «이번 주 실패한 것 정리해 줘» 같은 가끔 하는 일만 맡기세요. "

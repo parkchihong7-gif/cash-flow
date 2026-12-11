@@ -6,6 +6,8 @@
     python cli.py tick             돌 차례인 루틴을 지금 한 번 확인하고 돌립니다
     python cli.py tick --loop      1분마다 깨웁니다 (서버에 켜 두는 것)
     python cli.py run 3            3번 루틴을 지금 한 번 돌립니다
+    python cli.py mcp              Claude 연결 문 — 내 PC 의 Claude 앱·Claude Code 용 (stdio)
+    python cli.py mcp --http       Claude 연결 문 — 웹 주소로 (ROUTINE_HUB_MCP_TOKEN 필요)
 
 """
 
@@ -19,7 +21,7 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
-from routine_hub import runner               # noqa: E402
+from routine_hub import door, runner         # noqa: E402
 from routine_hub.seed import seed            # noqa: E402
 from routine_hub.stages import STAGES, summary  # noqa: E402
 from routine_hub.store import CADENCE, Store, StoreError  # noqa: E402
@@ -92,6 +94,18 @@ def cmd_run(args) -> int:
     return 0 if out["status"] in ("ok", "pc") else 1
 
 
+def cmd_mcp(args) -> int:
+    import os
+    store = Store()
+    if not args.http:
+        return door.serve_stdio(store)           # 이 길에서는 화면에 아무것도 찍지 않는다(글줄이 곧 규격)
+    try:
+        return door.serve_http(store, os.environ.get("ROUTINE_HUB_MCP_TOKEN", ""), args.host, args.port)
+    except door.DoorError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AI 루틴 대시보드")
     sub = parser.add_subparsers(dest="cmd")
@@ -105,6 +119,11 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run", help="루틴 하나를 지금 돌립니다")
     run.add_argument("routine_id", type=int)
     run.set_defaults(func=cmd_run)
+    mcp = sub.add_parser("mcp", help="Claude 연결 문")
+    mcp.add_argument("--http", action="store_true", help="웹 주소로 엽니다 (기본은 stdio)")
+    mcp.add_argument("--host", default="127.0.0.1")
+    mcp.add_argument("--port", type=int, default=8765)
+    mcp.set_defaults(func=cmd_mcp)
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()

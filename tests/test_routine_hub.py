@@ -959,3 +959,176 @@ def test_답의_마크다운_표는_진짜_표로_보인다(team, program):
     assert got["table"].rows == [["값", "1원", "2원"], ["무게", "1kg", ""]]
     assert got["lines"] == ["견준 결과입니다.", "출처: a"]
     assert "table" not in hub_ui._answer("표가 없는 글 | 하나")
+
+
+# ═════════════════════════════════════════════ 6단계 — Claude 연결 문 (MCP)
+import io  # noqa: E402
+
+from routine_hub import door  # noqa: E402
+
+
+def _rpc(store, method, params=None, msg_id=1, **kw):
+    return door.handle(store, {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params or {}}, **kw)
+
+
+def _tool(store, name, args=None, **kw):
+    out = _rpc(store, "tools/call", {"name": name, "arguments": args or {}}, **kw)["result"]
+    return out["content"][0]["text"], out["isError"]
+
+
+def test_문이_인사하고_도구를_알려_준다(store):
+    hello = _rpc(store, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}})["result"]
+    assert hello["protocolVersion"] == "2025-03-26" and "tools" in hello["capabilities"]
+    assert _rpc(store, "initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"] == door.VERSIONS[0]
+    assert door.handle(store, {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    tools = _rpc(store, "tools/list")["result"]["tools"]
+    assert [t["name"] for t in tools] == door.TOOL_NAMES
+    assert all(t["inputSchema"]["type"] == "object" and t["description"] for t in tools)
+    assert _rpc(store, "ping")["result"] == {}
+    assert _rpc(store, "resources/list")["error"]["code"] == -32601
+    assert json.loads(door.handle_text(store, "{깨진 글"))["error"]["code"] == -32700
+
+
+def test_문으로는_승인도_지우기도_예산도_못_한다():
+    names = " ".join(door.TOOL_NAMES)
+    for word in ("approve", "decide", "delete", "publish_mark", "budget", "provider_add", "provider_edit", "setting"):
+        assert word not in names
+    assert "publish_queue" in door.TOOL_NAMES                # 보기만 하는 것은 있다
+
+
+def test_말로_루틴을_만들고_켜고_끈다(team):
+    for n in range(12):                                      # 개수 제한 없음
+        text, bad = _tool(team, "routine_add", {"name": f"아침 글 {n}", "cadence": "daily", "at": "08:00",
+                                                "steps": [{"task": "요약", "prompt": "소식"},
+                                                          {"task": "글쓰기", "prompt": "초안"}],
+                                                "needs_approval": False})
+        assert not bad and "만들었습니다" in text
+    made = team.routines()
+    assert len(made) == 12 and made[0]["needs_approval"] == 1      # 글쓰기가 있으면 꺼도 켜진다
+    text, _ = _tool(team, "routine_list")
+    assert "아침 글 11" in text and "요약 → 글쓰기" in text
+    assert "껐습니다" in _tool(team, "routine_switch", {"id": made[0]["id"], "on": False})[0]
+    assert team.routine(made[0]["id"])["enabled"] == 0
+    _tool(team, "routine_switch", {"id": made[0]["id"], "on": False})          # 두 번 꺼도 꺼진 채
+    assert team.routine(made[0]["id"])["enabled"] == 0
+
+
+@pytest.mark.parametrize("args", [
+    {"name": "x", "cadence": "daily", "at": "08:00", "steps": []},
+    {"name": "x", "cadence": "daily", "at": "25:00", "steps": [{"task": "요약"}]},
+    {"name": "x", "cadence": "daily", "at": "08:00", "steps": [{"task": "없는 일"}]},
+    {"name": "x", "cadence": "daily", "at": "08:00", "steps": [{"task": "요약", "provider": "없는 AI"}]},
+    {"name": "x", "cadence": "daily", "at": "08:00", "steps": [{"task": "변화 확인", "prompt": "주소 없음"}]},
+    {"name": "x", "cadence": "daily", "at": "08:00", "steps": [{"task": "요약"}] * 4},
+])
+def test_틀린_루틴은_까닭을_말하고_안_만든다(team, args):
+    text, bad = _tool(team, "routine_add", args)
+    assert bad and text and team.routines() == []
+
+
+def test_말로_시킨_일도_같은_길을_간다(scout, net):
+    fake = Fake()
+    text, bad = _tool(scout, "command", {"text": "오늘 날짜", "task": "단순 정보 확인"}, transport=fake)
+    assert not bad and "제미나이 답" in text
+    assert scout.runs()[0]["source"] == "Claude"
+    text, bad = _tool(scout, "command", {"text": "소개 글", "task": "글쓰기"}, transport=fake)
+    assert "승인함" in text and len(scout.approvals("draft")) == 1 and scout.publish_queue() == []
+    text, bad = _tool(scout, "web", {"mode": "compare", "ask": "값",
+                                     "urls": ["https://shop.example/a", "https://shop.example/b"]},
+                      transport=fake, fetcher=net)
+    assert not bad and "10,000" in _sent(fake)
+    text, bad = _tool(scout, "web", {"mode": "read", "urls": ["https://shop.example/none"]}, transport=fake, fetcher=net)
+    assert "열지 못" in text                                      # 못 읽은 까닭이 글로 돌아온다
+    scout.set_setting("monthly_budget_won", "1")
+    scout.add_cost("Claude", 5)
+    text, _ = _tool(scout, "command", {"text": "글", "task": "글쓰기"}, transport=fake)
+    assert "월 예산" in text                                 # 문으로 와도 한도는 그대로
+
+
+def test_승인함은_보기만_하고_승인은_화면을_안내한다(team):
+    runner.run_command(team, "소개 글", "글쓰기", transport=Fake())
+    first = team.approvals("draft")[0]
+    text, bad = _tool(team, "approval_list")
+    assert not bad and "소개 글" in text and "사람이 화면" in text
+    text, _ = _tool(team, "approval_list", {"id": first["id"]})
+    assert "클로드 답" in text
+    assert _tool(team, "publish_queue")[0] == "발행 대기가 없습니다."
+    assert team.approvals("draft")[0]["status"] == "draft"
+    team.decide(first["id"], approve=True, by="홍길동")
+    text, _ = _tool(team, "publish_queue")
+    assert "홍길동" in text and "올리지 않습니다" in text
+    assert _tool(team, "publish_queue", {"id": 999})[1] is True
+
+
+def test_기록과_요약을_읽는다(team):
+    runner.run_command(team, "줄여 줘", "요약", transport=Fake({"generateContent": (500, "{}"), "/v1/messages": (500, "{}")}))
+    runner.run_command(team, "오늘 날짜", "단순 정보 확인", transport=Fake())
+    text, _ = _tool(team, "run_list", {"only_failed": True})
+    assert "줄여 줘" in text and "오늘 날짜" not in text
+    ok = team.runs()[0]
+    assert "제미나이 답" in _tool(team, "run_list", {"id": ok["id"]})[0]
+    assert "등록된 AI 3개" in _tool(team, "hub_status")[0]
+    text, _ = _tool(team, "provider_list")
+    assert "글쓰기: Claude" in text and SECRET not in text and "API_KEY" not in text
+
+
+def test_없는_도구와_틀린_인수(team):
+    assert _rpc(team, "tools/call", {"name": "approve"})["error"]["code"] == -32602
+    assert _tool(team, "routine_run", {"id": "셋"})[1] is True
+    assert _tool(team, "routine_run", {"id": 77})[1] is True
+    assert _tool(team, "command", {"text": "x", "task": "없는 일"})[1] is True
+
+
+def test_stdio_문은_한_줄에_하나씩_답한다(store):
+    asks = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "hub_status"}}]
+    out = io.StringIO()
+    door.serve_stdio(store, io.StringIO("\n".join(json.dumps(a) for a in asks) + "\n\n"), out)
+    lines = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert [m["id"] for m in lines] == [1, 2] and "등록된 AI" in lines[1]["result"]["content"][0]["text"]
+
+
+def test_웹_문은_열쇠가_맞아야_듣는다(store):
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    with pytest.raises(door.DoorError):
+        door.make_http_handler(store.path, "짧은열쇠")
+    key = "k" * 32
+    server = ThreadingHTTPServer(("127.0.0.1", 0), door.make_http_handler(store.path, key))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+
+    def post(path, headers=None, data=body):
+        req = urllib.request.Request(base + path, data=data, method="POST",
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as exc:
+            return exc.code, ""
+
+    try:
+        assert post("/mcp/" + "x" * 32)[0] == 404 and post("/mcp")[0] == 404 and post("/")[0] == 404
+        status, text = post("/mcp/" + key)
+        assert status == 200 and len(json.loads(text)["result"]["tools"]) == len(door.TOOLS)
+        assert post("/mcp", {"Authorization": "Bearer " + key})[0] == 200
+        note = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode()
+        assert post("/mcp/" + key, data=note)[0] == 202
+    finally:
+        server.shutdown()
+
+
+def test_화면이_문을_안내한다(program):
+    links = next(t for t in _console(program).tabs if t.key == "links")
+    panel = next(p for p in links.panels if p.key == "door")
+    assert len(panel.table.rows) == len(door.TOOLS)
+    assert any("못 하게" in n.title for n in panel.notes)
+
+
+def test_6단계가_끝났다고_적혀_있다():
+    assert STAGES[6].state == DONE

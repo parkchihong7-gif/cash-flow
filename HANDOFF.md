@@ -59,7 +59,14 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   (읽고 요약·비교 표·표로 뽑기·변화 확인·검색), 명령·루틴 지시에 주소를 적으면 먼저 읽어 넘김, 루틴 단계 «변화 확인»
   (안 바뀌면 AI 안 부르고 조용히 끝). 답의 마크다운 표는 화면에서 진짜 표로. 시험 102개. 실제 pypi.org 한 곳 읽기 확인.
   **검색은 Gemini 규격에 `tools: [{google_search: {}}]` 를 붙이는데 실제 키로 확인 못 함** — 키가 생기면 맨 먼저 볼 것.
-  휴대폰 폭에서 명령·실행 기록·AI 표가 가로로 넘침(8단계). 다음은 6단계(Claude 연결 문 MCP). 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
+  **6단계 완료(2026-12-11)**: Claude 연결 문 `routine_hub/door.py` — MCP 도구 11개(보기 6·시키기 5), 표준 라이브러리로
+  JSON-RPC 직접 구현. `python cli.py mcp`(stdio) / `mcp --http`(주소 `/mcp/<열쇠>` 또는 Bearer, `ROUTINE_HUB_MCP_TOKEN`
+  24자 이상, 틀리면 404). **승인·지우기·예산·AI 등록은 문에 일부러 없다**(시험이 지킴). 공식 `mcp` 파이썬 클라이언트로
+  stdio 접속·루틴 만들기 확인. **claude.ai 맞춤 커넥터·Duet 에서 붙는지는 미확인** — 클라우드에 올린 뒤 사장님 계정으로.
+  Cloud Run 은 포트 하나라 웹 문을 대시보드에 얹어야 함 → 공용(`dashboard/`) 수정이라 8단계에서 먼저 묻기. 시험 119개.
+  사장님 이해(2026-12-11): «Claude 가 주인, Aside 가 손». 대시보드가 Aside 를 직접 깨우지는 못하고 Aside 루틴 1개가
+  PC 할 일·발행 대기를 가져가는 방식임을 말씀드림(7단계).
+  휴대폰 폭에서 명령·실행 기록·AI 표가 가로로 넘침(8단계). 다음은 7단계(Aside·확장·텔레그램·주소 호출). 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.
 
 ## 로컬 화면 시험 (진짜 AI 없이)
