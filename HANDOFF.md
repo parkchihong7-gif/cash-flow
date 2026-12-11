@@ -40,6 +40,10 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
 - 원본은 그 아티팩트의 `src/page.txt`, `src/rounds/*.txt`. 새 회차를 더하려면
   Artifact read(`path`)로 받아 `page.html`·`rounds/*.html` 로 되돌리고, 사진은 `img/` 에 있는 것을 그대로 둔 채
   새 사진만 `tools/review_page.py img` → `build` → 같은 url 로 publish (새 사진·새 조각만 `files` 에).
+- AI 루틴 대시보드 기획안(2026-12-11, **승인 기다림 — 아직 만든 것 없음**): https://claude.ai/artifact/WNkHAe1tev8t3sCzQuyLQg
+  Aside 루틴(무료 3개·PC 켜져 있어야 함)을 보완하는 서버형 루틴 대시보드. 9단계·약 26시간. 사장님이 정할 것 5가지
+  (①17번으로 둘지 ②AI 연결 방식 ③Dust 가 무엇인지 ④발행은 사람이 ⑤Cloud Run)의 답을 받은 뒤 1단계부터.
+  단계가 끝날 때마다 그 문서 6장 표의 상태를 고친다. 원본은 `src/page.txt`, `src/rounds/01-기획안.txt`.
 - 규칙: CLAUDE.md 10장.
 
 ## 로컬 화면 시험 (진짜 AI 없이)
