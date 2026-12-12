@@ -1771,3 +1771,18 @@ def test_새_화면에_판매_금지_문구가_없다(site):
     boss, _, _ = site
     for page in OWNER_PAGES:
         assert find_banned(boss.get(f"{BOSS}/{page}").text) == [], page
+
+
+def test_서버의_파이썬_3_11_에서도_읽힌다():
+    """서버(Dockerfile)는 파이썬 3.11 이다. 더 새 판에서만 되는 글자 묶음(f-string 안의 역슬래시·같은 따옴표)을
+    쓰면 서버에서 화면이 통째로 안 달린다 — 실제로 그렇게 «Not Found» 가 났다."""
+    import shutil
+    import subprocess
+
+    old = shutil.which("python3.11")
+    if not old:
+        pytest.skip("이 환경에 python3.11 이 없다")
+    files = [str(p) for p in list(PRODUCT.glob("*.py")) + list((PRODUCT / "routine_hub").glob("*.py"))]
+    code = "import sys, ast\nfor f in sys.argv[1:]:\n    ast.parse(open(f, encoding='utf-8').read(), f)\n"
+    done = subprocess.run([old, "-c", code, *files], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-600:]

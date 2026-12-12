@@ -38,6 +38,9 @@ def e(text) -> str:
     return html.escape(str(text if text is not None else ""), quote=True)
 
 
+EXAMPLE_TAG = '<span class="badge warn">예시</span>'
+
+
 def tip(text: str) -> str:
     return f'<button type="button" class="q" data-tip="{e(text)}" aria-label="설명">?</button>'
 
@@ -455,13 +458,14 @@ def records(ctx: Ctx) -> str:
     for r in runs:
         label = RUN_STATUS.get(r["status"], r["status"])
         tone = {"ok": "ok", "failed": "bad"}.get(r["status"], "")
+        took = " · %.0f초" % r["seconds"] if r["seconds"] else ""
         detail = (f'<p class="small muted">까닭: {e(r["note"])}</p>' if r["note"] else "") + \
                  (render_text(r["result"]) if r["result"] else "")
         inner = (f'<div class="head"><span style="font-size:20px">{STATUS_ICON.get(r["status"], "•")}</span>'
                  f'<span class="title">{e(r["title"][:90])}</span>'
-                 f'{"<span class=\"badge warn\">예시</span>" if r["example"] else ""}<span class="badge {tone}">{e(label)}</span></div>'
+                 f'{EXAMPLE_TAG if r["example"] else ""}<span class="badge {tone}">{e(label)}</span></div>'
                  f'<div class="small muted">{e(r["started"])} · {e(r["source"])} · {e(r["provider"] or "—")}'
-                 f'{f" · {r["seconds"]:.0f}초" if r["seconds"] else ""}</div>')
+                 f'{took}</div>')
         body = f'<details><summary>자세히</summary>{detail}</details>' if detail else ""
         items += (f'<div class="item" data-status="{e(r["status"])}" data-ai="{e(r["provider"])}" '
                   f'data-today="{"1" if str(r["started"]).startswith(today) else "0"}">{inner}{body}</div>')
@@ -533,12 +537,13 @@ def provider_card(ctx: Ctx, p: dict) -> str:
     extra = (form(ctx, "provider_toggle", "connect", f'{hid}<button class="btn sm">{"끄기" if p["enabled"] else "켜기"}</button>', 'class="inline"')
              + form(ctx, "provider_delete", "connect",
                     f'{hid}<button class="btn sm danger" data-twice="정말 지울까요?">지우기</button>', 'class="inline"'))
+    trouble = '<p class="help">%s</p>' % e(p["status_note"]) if p["status_note"] and tone != "ok" else ""
     return (
         f'<div class="card"><div class="row">{logo(p)}<div class="grow"><b style="font-size:17px">{e(p["name"])}</b> '
-        f'{"<span class=\"badge warn\">예시</span>" if p["example"] else ""}<br>'
+        f'{EXAMPLE_TAG if p["example"] else ""}<br>'
         f'<span class="small"><span class="dot {tone}"></span> {text}'
         f'{" · 내 구독 계정" if p["connect"] == "pc" else ""}</span></div></div>'
-        f'{f"<p class=\"help\">{e(p["status_note"])}</p>" if p["status_note"] and tone != "ok" else ""}'
+        f'{trouble}'
         f'<div class="chips" style="margin:10px 0">{chips}</div>'
         f'<div class="small">오늘 {today}{f" / {day}" if day else ""}회 · 이번 달 {this_month}{f" / {month}" if month else ""}회</div>'
         f'{bar(this_month, month)}{honest}<div class="row" style="margin-top:8px">{buttons}{usage_link}</div>'
@@ -576,8 +581,8 @@ def add_wizard(ctx: Ctx) -> str:
         f'<div class="chips">{tasks}</div>'
         '<div class="row end" style="margin-top:14px"><button type="button" class="btn" data-prev>이전</button>'
         '<button class="btn primary big">연결하기</button></div></div>')
-    return (f'<div class="card" id="add"><h2>＋ AI 추가</h2>'
-            f'{form(ctx, "provider_add", "connect", inner, 'id="addai" class="wiz"')}</div>')
+    wizard = form(ctx, "provider_add", "connect", inner, 'id="addai" class="wiz"')
+    return f'<div class="card" id="add"><h2>＋ AI 추가</h2>{wizard}</div>'
 
 
 def duty_card(ctx: Ctx) -> str:
@@ -618,6 +623,7 @@ def claude_card(ctx: Ctx) -> str:
                   "올린 뒤 그 글의 주소를 쪽지의 «올린 글 주소» 칸에 적고 [올렸습니다] 를 누릅니다.\n"
                   "2) «PC 할 일» 이 있으면 하나만 골라, 적힌 계정으로 적힌 지시대로 하고, 결과를 «결과» 칸에 붙여 [결과 보내기] 를 누릅니다. "
                   "못 하면 까닭을 적고 [못 했습니다] 를 누릅니다.\n쪽지에 없는 일은 하지 않습니다. 할 것이 없으면 그대로 끝냅니다.")
+    no_hook = "" if hook else ' <span class="small muted">서버에 PC 문 열쇠가 아직 없어 주소 자리가 비어 있습니다</span>'
     return (
         '<div class="card"><h2>Claude 에게 말로 시키기</h2>'
         + step(bool(mcp), f'<b>1. 연결 주소를 복사합니다</b> {copy_mcp}')
@@ -630,7 +636,7 @@ def claude_card(ctx: Ctx) -> str:
         '<p class="help">Aside 루틴을 <b>하나만</b> 만들고 아래 문구를 붙여 넣으면, 승인한 글과 구독 계정 일을 가져가서 해 줍니다.</p>'
         f'<textarea class="hide" id="asidetext">{e(aside_text)}</textarea>'
         '<button type="button" class="btn" data-copy="#asidetext">Aside 루틴 문구 복사</button>'
-        f'{"" if hook else " <span class=\"small muted\">서버에 PC 문 열쇠가 아직 없어 주소 자리가 비어 있습니다</span>"}'
+        f'{no_hook}'
         '<details style="margin-top:12px"><summary>자세히 (서버 관리자용)</summary>'
         '<p class="small">연결 주소는 서버의 문 열쇠 두 개로 만들어집니다(클라우드: <code>bash deploy/루틴허브.sh</code>, '
         '다시 보기 <code>bash deploy/루틴허브.sh 주소</code>). Claude 연결 문은 MCP 규격이고 도구는 11개입니다: '
