@@ -64,27 +64,47 @@ class Answer:
     model: str = ""
     #: 그림이면 (파일 확장자, 바이트)
     images: list[tuple[str, bytes]] = field(default_factory=list)
+    #: 공급사가 응답 머리에 실어 준 남은 한도(있을 때만). 예: «남은 요청 48 / 50»
+    quota: str = ""
 
 
-def _http(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, str]:
+def _http(method: str, url: str, headers: dict, body: bytes | None) -> tuple:
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            return response.status, response.read().decode("utf-8", "replace")
+            return response.status, response.read().decode("utf-8", "replace"), dict(response.headers.items())
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", "replace")
+        return exc.code, exc.read().decode("utf-8", "replace"), {}
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise EngineError(f"연결하지 못했습니다 ({type(exc).__name__})") from None
 
 
 def _key(provider: dict) -> str:
+    """부를 때 쓸 키. 화면에서 넣어 잠가 둔 키(`_key`)가 먼저, 없으면 고급 설정의 환경변수."""
+    value = (provider.get("_key") or "").strip()
+    if value:
+        return value
     name = (provider.get("env_key") or "").strip()
-    if not name:
-        raise EngineError("키가 든 환경변수 이름이 비어 있습니다", "setup")
-    value = os.environ.get(name, "").strip()
+    value = os.environ.get(name, "").strip() if name else ""
     if not value:
-        raise EngineError(f"서버에 `{name}` 이 없습니다. 서버 비밀 저장소에 키를 넣어 주세요", "setup")
+        raise EngineError("키가 아직 없습니다. 연결 화면에서 이 AI 의 키를 넣어 주세요", "setup")
     return value
+
+
+#: (남은 값, 전체 값) 머리 이름. 회사가 실어 줄 때만 있다 — **분 단위 요청 한도**이지 요금제 잔량이 아니다.
+_QUOTA_HEADERS = (
+    ("anthropic-ratelimit-requests-remaining", "anthropic-ratelimit-requests-limit"),
+    ("x-ratelimit-remaining-requests", "x-ratelimit-limit-requests"),
+)
+
+
+def read_quota(headers: dict | None) -> str:
+    low = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    for left, total in _QUOTA_HEADERS:
+        if low.get(left, "").isdigit():
+            whole = f" / {low[total]}" if low.get(total, "").isdigit() else ""
+            return f"남은 요청 {low[left]}{whole}"
+    return ""
 
 
 def _base(provider: dict) -> str:
@@ -121,13 +141,18 @@ def _fail(status: int, text: str, key: str) -> EngineError:
 def _call(provider: dict, method: str, url: str, payload: dict | None, transport: Transport | None) -> dict:
     key = _key(provider)
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
-    status, text = (transport or _http)(method, url, _headers(provider, key), body)
+    got = (transport or _http)(method, url, _headers(provider, key), body)
+    status, text = got[0], got[1]
     if status >= 400:
         raise _fail(status, text, key)
     try:
-        return json.loads(text)
+        data = json.loads(text)
     except ValueError:
         raise EngineError("AI 의 답을 읽지 못했습니다") from None
+    quota = read_quota(got[2]) if len(got) > 2 else ""
+    if quota and isinstance(data, dict):
+        data["__quota"] = quota
+    return data
 
 
 def list_models(provider: dict, transport: Transport | None = None) -> list[str]:
@@ -175,7 +200,8 @@ def ask(provider: dict, system: str, user: str, *, want_image: bool = False, sea
             "messages": [{"role": "user", "content": user}]}, transport)
         text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
         usage = data.get("usage", {})
-        return Answer(text, usage.get("input_tokens", 0), usage.get("output_tokens", 0), model)
+        return Answer(text, usage.get("input_tokens", 0), usage.get("output_tokens", 0), model,
+                      quota=data.get("__quota", ""))
 
     if kind == "gemini":
         payload: dict = {"contents": [{"role": "user", "parts": [{"text": user}]}]}
@@ -213,4 +239,5 @@ def ask(provider: dict, system: str, user: str, *, want_image: bool = False, sea
     if not text:
         raise EngineError("빈 답이 왔습니다")
     usage = data.get("usage", {})
-    return Answer(text, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), model)
+    return Answer(text, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), model,
+                  quota=data.get("__quota", ""))
