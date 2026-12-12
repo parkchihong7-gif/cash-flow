@@ -78,6 +78,15 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   `deploy/루틴허브.sh`(열쇠·예약기·AI 키). 시험 141개, 휴대폰 390px 넘침 전 탭 0. 전체 시험 실패 81건은 모두 다른 번호의
   `data/` 파일 없음(기존). **실제 배포·실제 AI 키·Aside·텔레그램·claude.ai 커넥터·Cloud Scheduler 는 미확인** — 사장님이
   올린 뒤 `docs/admin.md` «처음 올린 뒤 확인할 것» 표대로 본다. (아래는 8단계 전의 메모)
+  **개편 완료(2026-12-12, 사장님 승인, 17번 폴더 안에서만)**: 화면을 통째로 새로 지음 — 사장님 `/routine/…`,
+  운영자·고객 `/c/routine-hub/app/…`(`routine_hub/site.py`·`views.py`·`assets.py`). 옛 공용 콘솔(`webui.py`)은 장부를 싣지 않는
+  문간(새 화면으로 보냄). **작업 공간 분리**: 장부가 접속키 주인마다 따로(`data/hub.db`, `data/ws/k<1차키 번호>.db`, `space.py`),
+  고객은 키를 준 사람의 AI 를 월 한도 안에서 빌려 씀. **돈(원·단가·예산) 삭제 → 횟수 한도**(프리셋 3개). **AI 키 금고**
+  (`vault.py`, 주 열쇠 `ROUTINE_HUB_SECRET_KEY`, 클라우드는 `bash products/routine-hub/cloud.sh`). 메뉴 7개·휴대폰 하단 탭.
+  `stages.py`·제작 현황 탭 삭제. 시험 158개(고객 2명 분리·한도·키 비노출·권한). **공용 파일은 권한 분류기가 막아 못 고침** —
+  접속키 화면(`_std_keys.html`)의 «판매용 키: 프로그램 전부를 쓰십니다» 문구는 그대로(사장님 허락 필요),
+  `deploy/루틴허브.sh 키 …`(환경변수 방식)는 남아 있으나 이제 화면에서 키를 넣는 것이 기본. **미확인**: 실제 키 호출,
+  공급사 남은 한도 머리값, [공식 사용량 보기] 주소들, 모델 자동 선택, 실제 배포에서의 금고·작업 공간 버킷 보관. (아래는 그 전 메모)
   다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
   깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.
