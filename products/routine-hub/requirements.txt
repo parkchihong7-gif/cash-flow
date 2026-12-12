@@ -1,4 +1,5 @@
-# 17. AI 루틴 대시보드 — 1단계(화면 틀)는 표준 라이브러리만 씁니다.
+# 17. AI 루틴 대시보드
 # 화면은 통합 대시보드(저장소 뿌리의 requirements.txt)가 띄웁니다.
 PyYAML>=6.0
 python-dotenv>=1.0
+cryptography>=42.0.0   # AI 키 금고
