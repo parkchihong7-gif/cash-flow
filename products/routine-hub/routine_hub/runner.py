@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from . import engines, notify, web
-from .store import Store, StoreError, cost_of
+from .store import Store, StoreError
 from .tasks import ALWAYS_REVIEW, STEP_ALIAS, WATCH
 
 AI_MARK = "※ 이 내용은 AI 가 생성했습니다."
@@ -43,8 +43,11 @@ def lineup(store: Store, task: str, chosen: str = "") -> list[dict]:
         if name and name in by_name and name not in names:
             names.append(name)
 
+    main, backup = store.duty().get(task, ("", ""))
     first = chosen or store.pick(task)
     push(first)
+    if not chosen or chosen == main:
+        push(backup)                                  # 연결 화면에서 정한 «막히면 넘길 AI»
     if first in by_name:
         push(by_name[first].get("fallback") or "")
     for name in store.assignments().get(task, []):
@@ -59,9 +62,13 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
 
     돌려주는 것: {status: ok|pc|failed, provider, result, note, tokens_in, tokens_out, cost}
 
-    돈: 월 예산이나 그 AI 의 월 한도에 닿았으면 **유료 AI 는 부르지 않고 건너뛴다.**
-    무료 등급은 계속 맡는다. 한도는 «부르기 전» 에 보므로 마지막 한 번은 조금 넘을 수 있다.
+    한도(횟수): 그 AI 의 하루·한 달 한도에 닿았으면 부르지 않고 «막히면 넘길 AI» 로 넘어간다.
+    고객은 자기 월 이용 한도에 닿으면 아무 AI 도 부르지 않고 멈춘다.
     """
+    blocked = store.member_blocked()
+    if blocked:
+        return {"status": "failed", "provider": "", "result": "", "note": blocked,
+                "tokens_in": 0, "tokens_out": 0, "cost": 0, "limit": True}
     queue = lineup(store, task, chosen)
     if not queue:
         return {"status": "failed", "provider": "", "result": "",
@@ -80,16 +87,13 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
             return {"status": "pc", "provider": name, "result": "",
                     "note": "; ".join(skipped + [f"{name}: PC 할 일 {job}번으로 남김"]),
                     "tokens_in": 0, "tokens_out": 0, "cost": 0}
-        limit = provider["daily_limit"]
-        if limit and store.calls_today(name) >= limit:
-            skipped.append(f"{name}: 하루 {limit}번 한도")
-            continue
-        money = store.blocked_by_money(provider)
-        if money:
-            skipped.append(f"{name}: {money}")
+        full = store.blocked_by_limit(provider)
+        if full:
+            skipped.append(f"{name}: {full}")
             continue
         try:
-            answer = engines.ask(provider, system_prompt(provider, task), text,
+            answer = engines.ask({**provider, "_key": store.provider_key(provider["id"])},
+                                 system_prompt(provider, task), text,
                                  want_image=(task == "이미지"), search=search, transport=transport)
         except engines.EngineError as exc:
             skipped.append(f"{name}: {exc}")
@@ -102,10 +106,10 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
             result = (result + "\n" if result else "") + "\n".join(f"그림 파일: {f}" for f in files)
         store.set_provider_status(provider["id"], "ok", "")
         store.count_call(name)
-        cost = cost_of(provider, answer.tokens_in, answer.tokens_out, len(answer.images))
-        store.add_cost(name, cost)
+        if answer.quota:
+            store.set_quota(provider["id"], answer.quota)
         return {"status": "ok", "provider": name, "result": result, "note": "; ".join(skipped),
-                "tokens_in": answer.tokens_in, "tokens_out": answer.tokens_out, "cost": cost}
+                "tokens_in": answer.tokens_in, "tokens_out": answer.tokens_out, "cost": 0}
     return {"status": "failed", "provider": queue[0]["name"], "result": "",
             "note": "; ".join(skipped), "tokens_in": 0, "tokens_out": 0, "cost": 0}
 
@@ -147,7 +151,7 @@ def run_command(store: Store, text: str, task: str, chosen: str = "", *, source:
     if got["status"] == "failed":
         run_id = store.add_run(text, source=source, provider=name, status="failed", seconds=seconds, note=note)
         return {"status": "failed", "provider": "", "run_id": run_id,
-                "message": "맡을 수 있는 AI 가 없었습니다 — " + note}
+                "message": note if got.get("limit") else "맡을 수 있는 AI 가 없었습니다 — " + note}
     result = _marked(store, got["result"])
     run_id = store.add_run(text, source=source, provider=name, status="ok", seconds=seconds, note=note,
                            result=result, tokens_in=got["tokens_in"], tokens_out=got["tokens_out"],
@@ -368,16 +372,7 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
         message = f"«{routine['name']}» 실패 — " + "; ".join(notes)
     if not quiet and source != "화면":        # 화면에서 누른 것은 사장님이 보고 계신다
         notify.send(store, {"ok": "✅ ", "pc": "🖥 "}.get(status, "⚠ ") + message)
-    _tell_budget(store)
     return {"status": status, "run_id": run_id, "message": message}
-
-
-def _tell_budget(store: Store) -> None:
-    """월 예산에 닿았으면 한 달에 한 번만 알린다."""
-    budget, month = store.budget(), schedule_month()
-    if budget and store.spent_month() >= budget and store.settings().get("budget_told") != month:
-        store.set_setting("budget_told", month)
-        notify.send(store, f"💰 이번 달 예산 {budget:,}원에 닿았습니다. 유료 AI 는 멈추고 무료 등급만 돕니다.")
 
 
 def schedule_month() -> str:
@@ -489,15 +484,22 @@ def check_provider(store: Store, provider_id: int, transport=None) -> dict:
         store.set_provider_status(provider_id, "pc", "")
         return {"ok": True, "message": f"{provider['name']} 은 PC 에서 실행하는 계정입니다. 서버에서 확인할 것이 없습니다"}
     try:
-        models = engines.list_models(provider, transport)
+        models = engines.list_models({**provider, "_key": store.provider_key(provider_id)}, transport)
     except engines.EngineError as exc:
         store.set_provider_status(provider_id, "failed", str(exc))
         return {"ok": False, "message": f"{provider['name']}: {exc}"}
     model = (provider.get("model") or "").strip()
+    picked = ""
+    if not model and models:                       # 모델 이름을 몰라도 되게 — 그 회사 목록에서 골라 둔다
+        from .catalog import brand_of, pick_model
+        picked = model = pick_model(brand_of(provider), models)
+        if picked:
+            store.update_provider(provider_id, model=picked)
     if model and models and model not in models:
         message = f"연결은 됐지만 «{model}» 모델이 목록에 없습니다. 쓸 수 있는 것: {', '.join(models[:12])}"
         store.set_provider_status(provider_id, "failed", message)
         return {"ok": False, "message": f"{provider['name']}: {message}"}
-    hint = "" if model else f" · 쓸 모델을 적어 주세요: {', '.join(models[:12])}"
-    store.set_provider_status(provider_id, "ok" if model else "nomodel", hint.strip(" ·"))
-    return {"ok": True, "message": f"{provider['name']} 연결됨 (모델 {len(models)}개 보임){hint}"}
+    hint = f" · 모델은 «{picked}» 로 골라 두었습니다" if picked else (
+        "" if model else " · 모델 목록을 받지 못했습니다. 고급 설정에 모델 이름을 적어 주세요")
+    store.set_provider_status(provider_id, "ok" if model else "nomodel", "" if model else hint.strip(" ·"))
+    return {"ok": True, "message": f"{provider['name']} 연결됨{hint}"}

@@ -97,10 +97,6 @@ class DoorError(ValueError):
     """부른 쪽이 고칠 수 있는 잘못. 글로 돌려준다."""
 
 
-def _won(value) -> str:
-    return f"{float(value or 0):,.1f}원".replace(".0원", "원")
-
-
 def _int(args: dict, key: str) -> int:
     value = args.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).lstrip("-").isdigit():
@@ -118,10 +114,9 @@ def call(store: Store, name: str, args: dict | None = None, *, transport=None, f
     args = args or {}
     if name == "hub_status":
         c = store.counts()
-        budget = f"한도 {_won(c['budget'])}" if c["budget"] else "한도 없음"
         return (f"등록된 AI {c['providers']}개 · 루틴 {c['routines']}개(켜짐 {c['routines_on']})\n"
                 f"승인 기다림 {c['waiting']}건 · 발행 대기 {c['queue']}건 · 최근 실패 {c['failed']}건\n"
-                f"이번 달 쓴 돈 {_won(c['spent'])} / {budget}\n"
+                f"오늘 AI 를 부른 횟수 {c['calls_today']}회\n"
                 f"마지막으로 깨운 때: {store.settings().get('last_tick') or '아직 없음'} (한국 시각)")
 
     if name == "provider_list":
@@ -237,14 +232,14 @@ def call(store: Store, name: str, args: dict | None = None, *, transport=None, f
         if args.get("id") is not None:
             run = store.run(_int(args, "id"))
             return (f"{run['id']}. {run['title']}\n{run['started']} · {run['source']} · {run['provider'] or '—'} · "
-                    f"{RUN_STATUS.get(run['status'], run['status'])} · {_won(run['cost_won'])}"
+                    f"{RUN_STATUS.get(run['status'], run['status'])}"
                     + (f"\n까닭: {run['note']}" if run["note"] else "")
                     + (f"\n\n{run['result'][:12000]}" if run["result"] else ""))
         limit = max(1, min(50, int(args.get("limit") or 15)))
         rows = [r for r in store.runs(200) if not args.get("only_failed") or r["status"] == "failed"][:limit]
         return "\n".join(
             f"{r['id']}. {r['started']} · {r['title'][:60]} · {r['source']} · {r['provider'] or '—'} · "
-            f"{RUN_STATUS.get(r['status'], r['status'])} · {_won(r['cost_won'])}"
+            f"{RUN_STATUS.get(r['status'], r['status'])}"
             + (f" — {r['note'][:120]}" if r["note"] else "") for r in rows) or "기록이 없습니다."
 
     raise DoorError(f"«{name}» 라는 도구가 없습니다")

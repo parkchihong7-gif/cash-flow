@@ -2,7 +2,6 @@
 
     python cli.py status           지금 등록된 AI·루틴·승인함 요약
     python cli.py status --demo    예시 값으로 (저장소를 건드리지 않습니다)
-    python cli.py stages           제작 단계표
     python cli.py tick             돌 차례인 루틴을 지금 한 번 확인하고 돌립니다
     python cli.py tick --loop      1분마다 깨웁니다 (서버에 켜 두는 것)
     python cli.py run 3            3번 루틴을 지금 한 번 돌립니다
@@ -25,7 +24,6 @@ sys.path.insert(0, str(BASE_DIR))
 
 from routine_hub import door, notify, runner  # noqa: E402
 from routine_hub.seed import seed            # noqa: E402
-from routine_hub.stages import STAGES, summary  # noqa: E402
 from routine_hub.store import CADENCE, Store, StoreError  # noqa: E402
 from routine_hub.tasks import TASKS             # noqa: E402
 
@@ -45,7 +43,7 @@ def _print_status(store: Store, demo: bool = False) -> int:
     print("AI 루틴 대시보드" + (" — 예시 값" if demo else ""))
     print(f"  등록된 AI {counts['providers']}개 · 루틴 {counts['routines']}개(켜짐 {counts['routines_on']})"
           f" · 승인 기다림 {counts['waiting']}건 · 발행 대기 {counts['queue']}건")
-    print(f"  이번 달 쓴 돈 {counts['spent']:,}원 / 한도 {counts['budget']:,}원")
+    print(f"  오늘 AI 를 부른 횟수 {counts['calls_today']}회")
     print("\n업무별 담당")
     missing = 0
     for name, _ in TASKS:
@@ -63,20 +61,12 @@ def _print_status(store: Store, demo: bool = False) -> int:
     return 2 if missing else 0
 
 
-def cmd_stages(_args) -> int:
-    info = summary()
-    for st in STAGES:
-        hours = f"{st.hours:g}시간" if st.hours else "—"
-        print(f"  {st.number}. [{st.state}] {st.title} ({hours}) — {st.check}")
-    print(f"\n{info['done']} / {info['total']} 단계 완료 · 남은 예상 약 {info['hours_left']:g}시간")
-    return 0
-
-
 def cmd_tick(args) -> int:
     import time
     store = Store()
     while True:
-        done = runner.tick(store)
+        from routine_hub import space
+        done = space.tick_all()
         notify.poll(store)                       # 텔레그램으로 온 말이 있으면 답한다(토큰이 없으면 아무 일도 안 함)
         for item in done:
             print(item["message"], flush=True)
@@ -117,7 +107,6 @@ def main(argv: list[str] | None = None) -> int:
     status = sub.add_parser("status", help="요약")
     status.add_argument("--demo", action="store_true", help="예시 값으로 봅니다")
     status.set_defaults(func=cmd_status)
-    sub.add_parser("stages", help="제작 단계표").set_defaults(func=cmd_stages)
     tick = sub.add_parser("tick", help="돌 차례인 루틴을 돌립니다")
     tick.add_argument("--loop", action="store_true", help="1분마다 되풀이")
     tick.set_defaults(func=cmd_tick)

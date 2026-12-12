@@ -142,7 +142,11 @@ def handle(store: Store, method: str, what: str, data: dict | None = None, *, ba
         elif what == "tick":
             from . import notify
             notify.poll(store, ai_transport=transport, fetcher=fetcher)
-            done = runner.tick(store, transport=transport, fetcher=fetcher)
+            from . import space
+            if store.path == Store().path:            # 서버의 깨우기: 모든 작업 공간을 돈다
+                done = space.tick_all(transport=transport, fetcher=fetcher)
+            else:
+                done = runner.tick(store, transport=transport, fetcher=fetcher)
             message = " / ".join(d["message"] for d in done) or "지금 돌 차례인 루틴이 없습니다"
         else:
             return 404, "text/plain; charset=utf-8", ""

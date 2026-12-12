@@ -3,7 +3,8 @@
 Cloud Run 은 안 쓸 때 잠들고, 깨어날 때 디스크가 비어 있다. 그대로 두면 루틴·승인함·실행 기록이
 하루에도 몇 번씩 사라진다. 그래서 켜질 때 버킷에서 받아 오고, 바뀌면 올려 둔다.
 
-* 통합 대시보드와 **같은 버킷·같은 칸**(`GCS_BUCKET`, `GCS_PREFIX`)의 `routine-hub/hub.db` 한 개만 쓴다.
+* 통합 대시보드와 **같은 버킷·같은 칸**(`GCS_BUCKET`, `GCS_PREFIX`)의 `routine-hub/` 아래만 쓴다:
+  사장님 장부 `hub.db` 와, 접속키 주인마다 한 권씩인 `ws/k<번호>.db`.
 * `GCS_BUCKET` 이 없으면(집 PC) 아무 일도 하지 않는다.
 * 파일을 그대로 올리지 않는다. SQLite `backup()` 으로 **앞뒤가 맞는 한 벌**을 떠서, 성한지 확인하고 올린다.
 * 안 바뀌었으면 올리지 않는다(1분마다 깨워도 버킷에 쓰는 일은 바뀔 때뿐).
@@ -31,23 +32,54 @@ def bucket_name() -> str:
     return "" if name.lower() in _PLACEHOLDERS or name.upper().startswith("YOUR_") else name
 
 
-def _key() -> str:
-    prefix = (os.environ.get("GCS_PREFIX") or "").strip().strip("/") or "cash-flow"
-    return f"{prefix}/{NAME}"
+def _prefix() -> str:
+    return (os.environ.get("GCS_PREFIX") or "").strip().strip("/") or "cash-flow"
 
 
-def _blob(client=None):
+def _key(path: Path | None = None) -> str:
+    """이 장부가 버킷에서 쓰는 이름. 사장님 장부는 `routine-hub/hub.db`, 나머지는 `routine-hub/ws/<파일>`."""
+    path = Path(path or db_path())
+    if path.parent.name == "ws":
+        return f"{_prefix()}/routine-hub/ws/{path.name}"
+    return f"{_prefix()}/{NAME}"
+
+
+def _client(client=None):
+    if client is not None:
+        return client
+    try:
+        from google.cloud import storage          # type: ignore
+        return storage.Client()
+    except Exception:                              # 라이브러리나 자격 증명이 없을 때
+        return None
+
+
+def _blob(client=None, path: Path | None = None):
     """버킷 속 장부 한 개. 버킷을 안 쓰거나 구글 라이브러리가 없으면 None."""
     name = bucket_name()
-    if not name:
-        return None
+    client = _client(client) if name else None
+    return client.bucket(name).blob(_key(path)) if client is not None else None
+
+
+def restore_all(client=None) -> int:
+    """켜질 때 한 번. 사장님 장부와 작업 공간 장부를 모두 받아 온다. 받은 권수를 돌려준다."""
+    got = int(restore(client=client))
+    name = bucket_name()
+    client = _client(client) if name else None
     if client is None:
-        try:
-            from google.cloud import storage          # type: ignore
-            client = storage.Client()
-        except Exception:                              # 라이브러리나 자격 증명이 없을 때
-            return None
-    return client.bucket(name).blob(_key())
+        return got
+    head = f"{_prefix()}/routine-hub/ws/"
+    try:
+        names = [b.name for b in client.list_blobs(name, prefix=head)]
+    except Exception as exc:
+        print(f"[routine-hub] 작업 공간 목록을 받지 못했습니다: {exc}")
+        return got
+    folder = db_path().parent / "ws"
+    for blob_name in names:
+        file = blob_name[len(head):]
+        if file.startswith("k") and file.endswith(".db") and "/" not in file:
+            got += int(restore(folder / file, client=client))
+    return got
 
 
 def _digest(path: Path) -> str:
@@ -77,7 +109,7 @@ def restore(path: Path | None = None, client=None) -> bool:
     """켜질 때 한 번. 버킷에 장부가 있으면 받아 온다. 받아 왔으면 True."""
     target = Path(path or db_path())
     with _lock:
-        blob = _blob(client)
+        blob = _blob(client, target)
         if blob is None:
             return False
         try:
@@ -109,7 +141,7 @@ def save(path: Path | None = None, client=None) -> bool:
     if not bucket_name() or not source.is_file():
         return False
     with _lock:
-        blob = _blob(client)
+        blob = _blob(client, source)
         if blob is None:
             return False
         copy = _snapshot(source)

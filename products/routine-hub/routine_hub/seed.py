@@ -8,19 +8,18 @@ from __future__ import annotations
 from .store import Store
 
 PROVIDERS = [
-    dict(name="Claude", vendor="Anthropic", connect="api", plan="paid", env_key="ANTHROPIC_API_KEY",
-         tasks="글쓰기, 검토", instructions="존댓말로. 자료에 없는 숫자는 지어내지 않기.",
-         monthly_won=20000),
-    dict(name="Gemini", vendor="Google", connect="api", plan="free", env_key="GEMINI_API_KEY",
+    dict(name="Claude", vendor="Anthropic", connect="api", plan="paid",
+         tasks="글쓰기, 검토", instructions="존댓말로. 자료에 없는 숫자는 지어내지 않기."),
+    dict(name="Gemini", vendor="Google", connect="api", plan="free",
          tasks="단순 정보 확인, 웹사이트 조사, 요약", instructions="표로 답하기. 출처 주소를 꼭 달기.",
          daily_limit=50, fallback="Claude"),
-    dict(name="나노바나나", vendor="Google", connect="api", plan="paid", env_key="GEMINI_API_KEY",
+    dict(name="나노바나나", vendor="Google", connect="api", plan="paid",
          tasks="이미지", instructions="가로 16:9, 글자 없는 그림.", daily_limit=20),
-    dict(name="Grok", vendor="xAI", connect="api", plan="paid", env_key="XAI_API_KEY",
+    dict(name="Grok", vendor="xAI", connect="api", plan="paid",
          base_url="https://api.x.ai/v1",
          tasks="동영상", instructions="6초 안, 세로 9:16.", daily_limit=5),
     dict(name="ChatGPT", vendor="OpenAI", connect="pc", plan="paid",
-         tasks="번역", instructions="구독 계정이라 PC 의 Aside 가 대신 합니다."),
+         tasks="번역", instructions="쉬운 말로 번역하기."),
 ]
 
 ROUTINES = [
@@ -47,16 +46,15 @@ def seed(store: Store) -> int:
         store.add_provider(example=True, **row)
     ids = [store.add_routine(example=True, **row) for row in ROUTINES]
     store.add_run("블로그 글 준비 3편", routine_id=ids[0], source="예약", provider="Gemini → Claude",
-                  status="ok", seconds=212, cost_won=380, started="예시 08:00", example=True)
+                  status="ok", seconds=212, started="예시 08:00", example=True)
     store.add_run("경쟁 상품 값 변동 살피기", routine_id=ids[1], source="예약", provider="Gemini",
-                  status="ok", seconds=41, cost_won=0, note="바뀐 곳 1곳", started="예시 10:00", example=True)
+                  status="ok", seconds=41, note="바뀐 곳 1곳", started="예시 10:00", example=True)
     store.add_run("이 주소 3개를 읽고 차이를 표로", source="Claude Duet", provider="Gemini",
                   status="failed", seconds=75, note="주소 1곳이 로그인 필요 — PC 로 넘겨야 함",
                   started="예시 11:20", example=True)
     for n in (1, 2, 3):
-        store.add_approval(f"[예시] 블로그 초안 {n}", "본문은 3단계부터 실제로 채워집니다.",
+        store.add_approval(f"[예시] 블로그 초안 {n}", "여기에 AI 가 쓴 초안이 보입니다. 읽어 보고 [승인] · [고쳐서 다시] · [버림] 중에서 고릅니다.",
                            routine_id=ids[0], provider="Claude", example=True)
-    store.set_setting("monthly_budget_won", "50000")
     with store._db() as db:
         db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('seeded','1')")
     return store.example_count()

@@ -64,6 +64,11 @@ CREATE TABLE IF NOT EXISTS pc_jobs(
   provider TEXT DEFAULT '', routine_id INTEGER, status TEXT DEFAULT 'todo', result TEXT DEFAULT '',
   created TEXT, finished TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS costs(name TEXT, month TEXT, won REAL DEFAULT 0, PRIMARY KEY(name, month));
+CREATE TABLE IF NOT EXISTS members(key_id INTEGER PRIMARY KEY, name TEXT DEFAULT '', monthly_limit INTEGER DEFAULT -1);
+CREATE TABLE IF NOT EXISTS member_calls(key_id INTEGER, month TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(key_id, month));
+CREATE TABLE IF NOT EXISTS secrets(provider_id INTEGER PRIMARY KEY, blob TEXT NOT NULL, saved TEXT);
+CREATE TABLE IF NOT EXISTS duty(task TEXT PRIMARY KEY, main TEXT DEFAULT '', backup TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS favorites(id INTEGER PRIMARY KEY, text TEXT NOT NULL, task TEXT DEFAULT '', created TEXT);
 """
 
 CADENCE = {"daily": "매일", "weekly": "매주", "hourly": "매시간", "manual": "손으로"}
@@ -88,12 +93,27 @@ MIGRATIONS = [
     ("approvals", "prompt", "TEXT DEFAULT ''"),
     ("approvals", "parent", "INTEGER DEFAULT 0"),    # 고쳐서 다시 만든 것이면 앞엣것 번호
     ("approvals", "published_url", "TEXT DEFAULT ''"),
+    # 개편 — 돈(원) 대신 횟수로 센다. 접속 링크·로고·공급사가 알려 준 남은 한도
+    ("providers", "monthly_limit", "INTEGER DEFAULT 0"),
+    ("providers", "brand", "TEXT DEFAULT ''"),
+    ("providers", "link", "TEXT DEFAULT ''"),
+    ("providers", "quota_seen", "TEXT DEFAULT ''"),
+    ("providers", "quota_at", "TEXT DEFAULT ''"),
 ]
+
+#: 사용량 프리셋 — AI 하나를 (하루, 한 달) 몇 번까지 부를지. 돈이 아니라 **횟수**로 지킨다.
+USAGE_PRESETS = {"아껴 쓰기": (20, 300), "보통": (50, 1000), "넉넉": (200, 4000)}
+#: 고객 한 사람이 한 달에 쓸 수 있는 횟수.
+MEMBER_PRESETS = {"아껴 쓰기": 50, "보통": 200, "넉넉": 1000}
+DEFAULT_PRESET = "보통"
 API_KINDS = ("anthropic", "gemini", "openai")
 
-DEFAULT_SETTINGS = {"monthly_budget_won": "50000", "ai_label": "1", "notify": "", "last_tick": "",
+DEFAULT_SETTINGS = {"ai_label": "1", "notify": "", "last_tick": "",
+                    # 개편 — 사용량 프리셋, 승인하는 사람 이름(한 번 받아 기억), 시작 도우미, 작업 공간 꼬리표
+                    "usage_preset": DEFAULT_PRESET, "member_preset": DEFAULT_PRESET, "approver": "",
+                    "onboard_done": "", "ws_role": "", "ws_key": "", "ws_tenant": "", "ws_name": "",
                     # 7단계 — 텔레그램 대화방 번호(비밀 아님. 봇 토큰은 환경변수에만), 읽은 데까지, 하루 발행 편수
-                    "telegram_chat": "", "telegram_offset": "0", "publish_per_day": "3", "budget_told": ""}
+                    "telegram_chat": "", "telegram_offset": "0", "publish_per_day": "3"}
 PC_STATUS = {"todo": "기다림", "done": "끝남", "failed": "못 함"}
 
 
@@ -106,8 +126,16 @@ def _now() -> str:
 
 
 class Store:
-    def __init__(self, path: Path | str | None = None):
+    """장부 한 권 = 작업 공간 하나.
+
+    접속키 주인마다 파일이 따로다(루틴·승인함·기록이 섞일 길이 없다). 고객의 장부에는 AI 계정이 없고,
+    `pool`(그 고객을 맡은 사장님·운영자의 장부)의 AI 를 빌려 쓴다. `member` 는 그 고객의 1차키 번호다.
+    """
+
+    def __init__(self, path: Path | str | None = None, pool: "Store | None" = None, member: int = 0):
         self.path = Path(path) if path else default_path()
+        self.pool = pool
+        self.member = int(member or 0)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.executescript(SCHEMA)
@@ -140,7 +168,9 @@ class Store:
                      tasks: str | list[str] = "", instructions: str = "",
                      daily_limit: int = 0, monthly_won: int = 0, fallback: str = "",
                      api_kind: str = "", base_url: str = "", example: bool = False,
-                     won_in: float = 0, won_out: float = 0, won_image: float = 0) -> int:
+                     monthly_limit: int = 0, brand: str = "", link: str = "") -> int:
+        if self.pool:
+            raise StoreError("AI 연결은 이 작업 공간에서 바꿀 수 없습니다")
         name = (name or "").strip()
         if not name:
             raise StoreError("AI 이름을 적어 주세요")
@@ -157,12 +187,12 @@ class Store:
             cur = db.execute(
                 "INSERT INTO providers(name,vendor,connect,plan,model,env_key,tasks,instructions,"
                 "daily_limit,monthly_won,fallback,example,created,api_kind,base_url,"
-                "won_in,won_out,won_image) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "monthly_limit,brand,link) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, vendor, connect, plan if plan in ("free", "paid") else "paid", model,
                  env_key.strip(), ", ".join(words), instructions.strip(),
                  max(0, int(daily_limit or 0)), max(0, int(monthly_won or 0)), fallback.strip(),
                  int(example), _now(), api_kind, base_url,
-                 _price(won_in), _price(won_out), _price(won_image)))
+                 max(0, int(monthly_limit or 0)), brand.strip(), _clean_link(link)))
             return cur.lastrowid
 
     def provider(self, provider_id: int) -> dict:
@@ -172,11 +202,12 @@ class Store:
         raise StoreError("그 번호의 AI 가 없습니다")
 
     def update_provider(self, provider_id: int, **changes) -> None:
+        if self.pool:
+            raise StoreError("AI 연결은 이 작업 공간에서 바꿀 수 없습니다")
         """업무 지시서 고치기. 넘긴 칸만 바꾼다."""
         self.provider(provider_id)
-        allowed = {"model", "env_key", "tasks", "instructions", "daily_limit", "monthly_won",
-                   "fallback", "api_kind", "base_url", "won_in", "won_out", "won_image"}
-        prices = {"won_in", "won_out", "won_image"}
+        allowed = {"model", "env_key", "tasks", "instructions", "daily_limit", "monthly_limit",
+                   "fallback", "api_kind", "base_url", "link", "name"}
         clean = {}
         for key, value in changes.items():
             if key not in allowed:
@@ -189,14 +220,18 @@ class Store:
                 raise StoreError("회사 규격은 Claude · Gemini · OpenAI 규격 중에서 고릅니다")
             if key == "base_url":
                 value = _clean_url(value)
-            if key in ("daily_limit", "monthly_won"):
+            if key in ("daily_limit", "monthly_limit"):
                 value = max(0, int(value or 0))
-            if key in prices:
-                value = _price(value)
+            if key == "link":
+                value = _clean_link(value)
+            if key == "name":
+                value = str(value or "").strip()
+                if not value or any(p["name"] == value and p["id"] != provider_id for p in self.providers()):
+                    raise StoreError("그 이름은 쓸 수 없습니다(비었거나 이미 있음)")
             clean[key] = value.strip() if isinstance(value, str) else value
         if not clean:
             return
-        # 단가·한도만 고쳤으면 연결 상태는 그대로 둔다. 키·모델·주소를 고쳤을 때만 다시 확인하게 한다.
+        # 한도·지시만 고쳤으면 연결 상태는 그대로 둔다. 키·모델·주소를 고쳤을 때만 다시 확인하게 한다.
         recheck = bool(set(clean) & {"model", "env_key", "api_kind", "base_url"})
         with self._db() as db:
             db.execute(f"UPDATE providers SET {', '.join(k + '=?' for k in clean)}"
@@ -204,71 +239,186 @@ class Store:
                        (*clean.values(), provider_id))
 
     def set_provider_status(self, provider_id: int, status: str, note: str = "") -> None:
+        if self.pool:
+            return self.pool.set_provider_status(provider_id, status, note)
         with self._db() as db:
             db.execute("UPDATE providers SET status=?, status_note=?, checked=? WHERE id=?",
                        (status, note[:300], _now(), provider_id))
 
     def calls_today(self, name: str) -> int:
+        if self.pool:
+            return self.pool.calls_today(name)
         """오늘 이 AI 를 부른 횟수(성공한 것). 하루 한도를 지키는 데 쓴다."""
         today = schedule.now().strftime("%Y-%m-%d")
         return self._rows("SELECT COALESCE(SUM(n),0) AS n FROM calls WHERE name=? AND day=?",
                           name, today)[0]["n"]
 
     def count_call(self, name: str) -> None:
+        if self.pool:
+            self.pool.count_call(name)
+            self.pool.count_member(self.member)
+            return
         today = schedule.now().strftime("%Y-%m-%d")
         with self._db() as db:
             db.execute("INSERT INTO calls(name,day,n) VALUES(?,?,1) "
                        "ON CONFLICT(name,day) DO UPDATE SET n=n+1", (name, today))
 
-    # ───────────────────────────────────────────── 쓴 돈
-    def add_cost(self, name: str, won: float) -> None:
-        """이 AI 가 이번 달 쓴 돈에 더한다. 실패한 호출은 부르지 않는다(돈이 나가지 않았으므로)."""
-        if won <= 0:
-            return
-        with self._db() as db:
-            db.execute("INSERT INTO costs(name,month,won) VALUES(?,?,?) "
-                       "ON CONFLICT(name,month) DO UPDATE SET won=won+excluded.won",
-                       (name, _month(), float(won)))
-
-    def spent_month(self, name: str | None = None) -> float:
-        """이번 달(한국 시각) 쓴 돈. 이름을 주면 그 AI 것만. 예시 기록은 세지 않는다."""
-        if name is None:
-            return self._rows("SELECT COALESCE(SUM(won),0) AS s FROM costs WHERE month=?", _month())[0]["s"]
-        return self._rows("SELECT COALESCE(SUM(won),0) AS s FROM costs WHERE month=? AND name=?",
-                          _month(), name)[0]["s"]
-
     def calls_month(self, name: str) -> int:
+        if self.pool:
+            return self.pool.calls_month(name)
         return self._rows("SELECT COALESCE(SUM(n),0) AS n FROM calls WHERE name=? AND day LIKE ?",
                           name, _month() + "%")[0]["n"]
 
-    def budget(self) -> int:
-        try:
-            return max(0, int(self.settings()["monthly_budget_won"] or 0))
-        except ValueError:
-            return 0
+    # ───────────────────────────────────────────── 사용량 한도 (횟수)
+    def limits_of(self, provider: dict) -> tuple[int, int]:
+        """이 AI 의 (하루, 한 달) 한도. 따로 적지 않았으면 프리셋. 0 은 «제한 없음»."""
+        if self.pool:
+            return self.pool.limits_of(provider)
+        day, month = USAGE_PRESETS.get(self.settings()["usage_preset"], USAGE_PRESETS[DEFAULT_PRESET])
+        return provider.get("daily_limit") or day, provider.get("monthly_limit") or month
 
-    def blocked_by_money(self, provider: dict) -> str:
-        """돈 때문에 이 AI 를 부르면 안 되는 까닭. 불러도 되면 빈 문자열.
-
-        **무료 등급은 막지 않는다.** 돈이 드는(유료 · API 키) AI 만 본다.
-        """
-        if provider["plan"] != "paid" or provider["connect"] != "api":
-            return ""
-        budget = self.budget()
-        if budget and self.spent_month() >= budget:
-            return f"월 예산 {budget:,}원 한도"
-        own = provider.get("monthly_won") or 0
-        if own and self.spent_month(provider["name"]) >= own:
-            return f"이 AI 의 월 {own:,}원 한도"
+    def blocked_by_limit(self, provider: dict) -> str:
+        """한도 때문에 이 AI 를 부르면 안 되는 까닭. 불러도 되면 빈 문자열."""
+        day, month = self.limits_of(provider)
+        name = provider["name"]
+        if day and self.calls_today(name) >= day:
+            return f"오늘 한도 {day}회를 다 썼습니다"
+        if month and self.calls_month(name) >= month:
+            return f"이번 달 한도 {month}회를 다 썼습니다"
         return ""
 
+    def set_quota(self, provider_id: int, text: str) -> None:
+        """공급사가 응답에 실어 준 남은 한도. 우리가 센 값이 아니라 **그 회사가 말한 값**이다."""
+        if self.pool:
+            return self.pool.set_quota(provider_id, text)
+        with self._db() as db:
+            db.execute("UPDATE providers SET quota_seen=?, quota_at=? WHERE id=?", (text[:120], _now(), provider_id))
+
+    # ───────────────────────────────────────────── 고객(내가 키를 준 사람)의 이용 한도
+    def member_limit(self, key_id: int) -> int:
+        """고객 한 사람의 월 한도(회). 0 은 제한 없음."""
+        row = self._rows("SELECT monthly_limit FROM members WHERE key_id=?", key_id)
+        if row and row[0]["monthly_limit"] >= 0:
+            return row[0]["monthly_limit"]
+        return MEMBER_PRESETS.get(self.settings()["member_preset"], MEMBER_PRESETS[DEFAULT_PRESET])
+
+    def set_member(self, key_id: int, *, name: str = "", monthly_limit: int | None = None) -> None:
+        with self._db() as db:
+            db.execute("INSERT INTO members(key_id,name) VALUES(?,?) ON CONFLICT(key_id) DO UPDATE SET "
+                       "name=CASE WHEN excluded.name='' THEN name ELSE excluded.name END", (key_id, name.strip()))
+            if monthly_limit is not None:
+                db.execute("UPDATE members SET monthly_limit=? WHERE key_id=?", (max(-1, int(monthly_limit)), key_id))
+
+    def member_used(self, key_id: int) -> int:
+        return self._rows("SELECT COALESCE(SUM(n),0) AS n FROM member_calls WHERE key_id=? AND month=?",
+                          key_id, _month())[0]["n"]
+
+    def count_member(self, key_id: int) -> None:
+        if not key_id:
+            return
+        with self._db() as db:
+            db.execute("INSERT INTO member_calls(key_id,month,n) VALUES(?,?,1) "
+                       "ON CONFLICT(key_id,month) DO UPDATE SET n=n+1", (key_id, _month()))
+
+    def members(self) -> list[dict]:
+        rows = self._rows("SELECT * FROM members ORDER BY key_id")
+        for row in rows:
+            row["limit"], row["used"] = self.member_limit(row["key_id"]), self.member_used(row["key_id"])
+        return rows
+
+    def my_usage(self) -> tuple[int, int]:
+        """(이번 달 쓴 횟수, 한도). 고객 작업 공간에서만 뜻이 있다. 한도 0 은 제한 없음."""
+        if not self.pool or not self.member:
+            return 0, 0
+        return self.pool.member_used(self.member), self.pool.member_limit(self.member)
+
+    def member_blocked(self) -> str:
+        used, limit = self.my_usage()
+        if self.pool and self.member and limit and used >= limit:
+            return f"이번 달 이용 한도({limit}회)를 다 썼어요. 다음 달에 다시 쓸 수 있습니다"
+        return ""
+
+    # ───────────────────────────────────────────── AI 키 보관 (암호로 잠가 둔다)
+    def set_provider_key(self, provider_id: int, key: str) -> None:
+        from . import vault
+        if self.pool:
+            raise StoreError("AI 연결은 이 작업 공간에서 바꿀 수 없습니다")
+        self.provider(provider_id)
+        key = (key or "").strip()
+        if len(key) < 8 or any(ch.isspace() for ch in key):
+            raise StoreError("키가 너무 짧거나 빈칸이 들어 있습니다. 다시 복사해 붙여 주세요")
+        with self._db() as db:
+            db.execute("INSERT INTO secrets(provider_id,blob,saved) VALUES(?,?,?) "
+                       "ON CONFLICT(provider_id) DO UPDATE SET blob=excluded.blob, saved=excluded.saved",
+                       (provider_id, vault.seal(key), _now()))
+            db.execute("UPDATE providers SET status='unchecked' WHERE id=?", (provider_id,))
+
+    def provider_key(self, provider_id: int) -> str:
+        """잠가 둔 키를 푼다. 없으면 빈 글자. **화면·기록에 내보내지 않는다** — AI 를 부를 때만 쓴다."""
+        from . import vault
+        if self.pool:
+            return self.pool.provider_key(provider_id)
+        row = self._rows("SELECT blob FROM secrets WHERE provider_id=?", provider_id)
+        return vault.open_(row[0]["blob"]) if row else ""
+
+    def delete_provider(self, provider_id: int) -> str:
+        if self.pool:
+            raise StoreError("AI 연결은 이 작업 공간에서 바꿀 수 없습니다")
+        name = self.provider(provider_id)["name"]
+        with self._db() as db:
+            db.execute("DELETE FROM providers WHERE id=?", (provider_id,))
+            db.execute("DELETE FROM secrets WHERE provider_id=?", (provider_id,))
+            db.execute("UPDATE duty SET main='' WHERE main=?", (name,))
+            db.execute("UPDATE duty SET backup='' WHERE backup=?", (name,))
+        return name
+
+    # ───────────────────────────────────────────── 업무별 담당 (맡는 AI · 막히면 넘길 AI)
+    def duty(self) -> dict[str, tuple[str, str]]:
+        if self.pool:
+            return self.pool.duty()
+        return {r["task"]: (r["main"], r["backup"]) for r in self._rows("SELECT * FROM duty")}
+
+    def set_duty(self, task: str, main: str, backup: str = "") -> None:
+        if self.pool:
+            raise StoreError("담당은 이 작업 공간에서 바꿀 수 없습니다")
+        names = {p["name"] for p in self.providers()}
+        for name in (main, backup):
+            if name and name not in names:
+                raise StoreError(f"«{name}» 이라는 AI 가 없습니다")
+        with self._db() as db:
+            db.execute("INSERT INTO duty(task,main,backup) VALUES(?,?,?) ON CONFLICT(task) DO UPDATE SET "
+                       "main=excluded.main, backup=excluded.backup", (task, main, "" if backup == main else backup))
+
+    # ───────────────────────────────────────────── 자주 쓰는 명령
+    def favorites(self) -> list[dict]:
+        return self._rows("SELECT * FROM favorites ORDER BY id DESC")
+
+    def add_favorite(self, text: str, task: str = "") -> None:
+        text = (text or "").strip()
+        if not text:
+            raise StoreError("저장할 명령을 적어 주세요")
+        if any(f["text"] == text for f in self.favorites()):
+            return
+        with self._db() as db:
+            db.execute("INSERT INTO favorites(text,task,created) VALUES(?,?,?)", (text[:500], task, _now()))
+
+    def delete_favorite(self, fav_id: int) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM favorites WHERE id=?", (fav_id,))
+
     def providers(self, only_enabled: bool = False) -> list[dict]:
+        if self.pool:
+            return self.pool.providers(only_enabled)
         rows = self._rows("SELECT * FROM providers ORDER BY id")
+        keyed = {r["provider_id"] for r in self._rows("SELECT provider_id FROM secrets")}
         for row in rows:
             row["task_list"] = split_tasks(row["tasks"])
+            row["has_key"] = row["id"] in keyed
         return [r for r in rows if r["enabled"]] if only_enabled else rows
 
     def toggle_provider(self, provider_id: int) -> bool:
+        if self.pool:
+            return self.pool.toggle_provider(provider_id)
         return self._toggle("providers", provider_id)
 
     def assignments(self) -> dict[str, list[str]]:
@@ -280,7 +430,15 @@ class Store:
         return table
 
     def pick(self, task: str) -> str:
-        """이 업무를 맡을 AI 이름. 없으면 빈 문자열 — 화면이 «담당 없음» 으로 알린다."""
+        """이 업무를 맡을 AI 이름. 없으면 빈 문자열 — 화면이 «담당 없음» 으로 알린다.
+
+        담당을 따로 정해 두었으면(연결 화면의 «글쓰기: [Claude]») 그 AI, 아니면 그 일을 맡겠다고 한 첫 AI.
+        """
+        live = {p["name"] for p in self.providers(only_enabled=True)}
+        main, backup = self.duty().get(task, ("", ""))
+        for name in (main, backup):
+            if name in live:
+                return name
         return (self.assignments().get(task) or [""])[0]
 
     # ───────────────────────────────────────────── 루틴
@@ -543,8 +701,11 @@ class Store:
     def clear_examples(self) -> int:
         count = self.example_count()
         with self._db() as db:
+            gone = [r["id"] for r in db.execute("SELECT id FROM providers WHERE example=1")]
             for table in ("providers", "routines", "runs", "approvals"):
                 db.execute(f"DELETE FROM {table} WHERE example=1")
+            for pid in gone:
+                db.execute("DELETE FROM secrets WHERE provider_id=?", (pid,))
             db.execute("INSERT INTO settings(key,value) VALUES('seeded','1') "
                        "ON CONFLICT(key) DO UPDATE SET value='1'")
         return count
@@ -562,8 +723,7 @@ class Store:
             "queue": len(self.publish_queue()),
             "pc": len(self.pc_jobs()),
             "failed": sum(1 for r in self.runs(200) if r["status"] == "failed"),
-            "spent": self.spent_month(),
-            "budget": self.budget(),
+            "calls_today": sum(self.calls_today(p["name"]) for p in self.providers()),
         }
 
 
@@ -581,38 +741,19 @@ def _month() -> str:
     return schedule.now().strftime("%Y-%m")
 
 
-def _price(value) -> float:
-    """단가 칸. 비우면 0. 쉼표는 봐준다."""
-    text = str(value if value is not None else "").replace(",", "").strip()
-    if not text:
-        return 0.0
-    try:
-        number = float(text)
-    except ValueError:
-        raise StoreError("단가는 숫자로 적어 주세요 (예: 4200)") from None
-    if number < 0:
-        raise StoreError("단가는 0 이상이어야 합니다")
-    return number
-
-
-def cost_of(provider: dict, tokens_in: int = 0, tokens_out: int = 0, images: int = 0) -> float:
-    """쓴 돈(원) = 토큰 × 사장님이 적은 단가. 단가를 안 적었으면 0 — 값을 짐작하지 않는다."""
-    return ((tokens_in or 0) * (provider.get("won_in") or 0)
-            + (tokens_out or 0) * (provider.get("won_out") or 0)) / 1_000_000 \
-        + (images or 0) * (provider.get("won_image") or 0)
-
-
-def needs_price(provider: dict) -> bool:
-    """유료 · API 키 계정인데 단가가 비어 있다 — 예산 한도가 이 AI 를 지켜 주지 못한다."""
-    return (provider["plan"] == "paid" and provider["connect"] == "api"
-            and not (provider.get("won_in") or provider.get("won_out") or provider.get("won_image")))
-
-
 def _clean_url(url: str) -> str:
     url = (url or "").strip().rstrip("/")
     if url and not url.startswith(("https://", "http://localhost", "http://127.0.0.1")):
         raise StoreError("주소는 https:// 로 시작해야 합니다 (내 PC 의 Ollama 는 http://localhost 가능)")
     return url
+
+
+def _clean_link(url: str) -> str:
+    """그 AI 를 여는 접속 링크. 새 창으로 여는 주소라 https 만 받는다."""
+    url = (url or "").strip()
+    if url and not url.startswith("https://"):
+        raise StoreError("접속 링크는 https:// 로 시작해야 합니다")
+    return url[:300]
 
 
 def _looks_like_secret(text: str) -> bool:
