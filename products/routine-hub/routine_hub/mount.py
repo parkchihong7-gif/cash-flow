@@ -44,9 +44,11 @@ def _same(given: str, token: str) -> bool:
 
 
 def mount(app) -> None:
-    keep.restore()
+    keep.restore_all()
     from .seed import seed
     seed(Store())                         # 받아 온 것이 없을 때(처음)만 예시를 넣는다
+    from . import site
+    site.register(app)                    # 새 화면: /routine/… (사장님) · /c/routine-hub/app/… (운영자·고객)
 
     def reply(status: int, body: str = "", kind: str = "application/json; charset=utf-8") -> Response:
         return Response(content=body, status_code=status, media_type=kind if body else None, headers=HEADERS)

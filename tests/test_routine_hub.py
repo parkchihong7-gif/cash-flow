@@ -1,4 +1,4 @@
-"""17번 AI 루틴 대시보드 테스트 (1단계 화면 틀·저장소, 2단계 AI 연결·명령 실행).
+"""17번 AI 루틴 대시보드 테스트 — 저장소·실행기·문, 그리고 개편(작업 공간·한도·키 금고·새 화면).
 
 핵심 검사 넷:
 1. **개수 제한이 없는가** (AI 계정도 루틴도)
@@ -18,7 +18,7 @@ from core.registry import Registry
 from core.webui import load_handler
 from routine_hub import engines, runner
 from routine_hub.seed import seed
-from routine_hub.stages import DONE, STAGES, summary
+
 from routine_hub.store import Store, StoreError
 from routine_hub.tasks import ALWAYS_REVIEW, TASK_NAMES, split_tasks
 
@@ -154,44 +154,10 @@ def _console(program):
     return load_console(program)
 
 
-def test_콘솔_자리가_다_있다(program):
-    con = _console(program)
-    keys = [tab.key for tab in con.tabs]
-    for key in ("command", "routines", "approvals", "queue", "runs", "providers", "links", "settings", "stages"):
-        assert key in keys
-    client_tabs = {tab.key for tab in con.tabs if not tab.admin_only}
-    assert {"approvals", "queue", "runs"} <= client_tabs
-    assert "providers" not in client_tabs    # 고객은 AI 설정을 건드리지 않는다
 
 
-def test_화면_동작(program):
-    handle = load_handler(program)
-    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
-    assert go("provider_add", name="퍼플렉시티", tasks="웹사이트 조사",
-              connect="x", env_key="PPLX_API_KEY").startswith("saved=")
-    assert go("provider_add", name="나쁜", env_key="sk-live-123").startswith("error=")
-    assert go("routine_add", name="아침 정리", cadence="매일", at="08:00",
-              task1="웹사이트 조사", prompt1="소식", task2="글쓰기",
-              deliver="승인함").startswith("saved=")
-    assert go("routine_add", name="빈 것", task1="— 없음 —").startswith("error=")
-    assert go("decide", item="1 — x", decision="승인", by="").startswith("error=")
-    assert go("decide", item="1 — x", decision="승인", by="홍길동").startswith("saved=")
-    assert go("published", item="1 — x").startswith("saved=")
-    assert go("settings", monthly_budget_won="abc").startswith("error=")
-    assert go("settings", monthly_budget_won="30000", ai_label="on") == "saved=1"
-    # 예시 AI 는 모델이 비어 있다: 부르지 못하고, 무엇을 하면 되는지 알려 준다.
-    out = go("command", text="값 확인", task="단순 정보 확인", provider="알아서 (담당표대로)")
-    assert out.startswith("error=") and "연결 확인" in out
-    assert go("clear_examples").startswith("saved=")
-    assert go("nope").startswith("error=")
 
 
-def test_담당_없는_업무를_먼저_알린다(program):
-    handle = load_handler(program)
-    handle(program, {}, "clear_examples", {})
-    con = _console(program)
-    stat = next(s for s in con.stats if s.label == "등록된 AI")
-    assert stat.tone == "bad" and "담당 없는 업무" in stat.hint
 
 
 def test_판매_문구에_금지_표현이_없다():
@@ -201,13 +167,6 @@ def test_판매_문구에_금지_표현이_없다():
 
 
 # ───────────────────────────────────────────── 단계표·명령줄
-def test_단계표(capsys):
-    assert [s.number for s in STAGES] == list(range(len(STAGES)))
-    assert STAGES[1].state == DONE
-    assert summary()["done"] >= 2
-    cli = load_product_cli("routine-hub")
-    assert cli.main(["stages"]) == 0
-    assert "단계 완료" in capsys.readouterr().out
 
 
 def test_예시_요약은_저장소를_건드리지_않는다(tmp_path, monkeypatch, capsys):
@@ -322,12 +281,6 @@ def test_하루_한도를_넘긴_AI_는_부르지_않는다(team):
     assert sum("generateContent" in c[1] for c in fake.calls) == 1
 
 
-def test_키가_없으면_까닭을_말하고_키_값은_새지_않는다(store, monkeypatch):
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    store.add_provider("Gemini", env_key="GEMINI_API_KEY", model="g-1", tasks="요약")
-    out = runner.run_command(store, "줄여 줘", "요약", transport=Fake())
-    assert out["status"] == "failed" and "GEMINI_API_KEY" in out["message"]
-    assert store.providers()[0]["status"] == "failed"
 
 
 def test_오류_문구에_키가_섞여_와도_지운다(team):
@@ -367,31 +320,8 @@ def test_동영상은_아직_서버에서_만들지_않는다고_말한다(team)
     assert out["status"] == "failed" and "동영상" in out["message"] and not fake.calls
 
 
-def test_연결_확인(team):
-    ids = {p["name"]: p["id"] for p in team.providers()}
-    fake = Fake()
-    bad_model = runner.check_provider(team, ids["Claude"], fake)       # c-1 은 목록에 없다
-    assert not bad_model["ok"] and "m-1" in bad_model["message"]
-    team.update_provider(ids["Claude"], model="m-2")
-    assert runner.check_provider(team, ids["Claude"], fake)["ok"]
-    assert team.provider(ids["Claude"])["status"] == "ok"
-    assert all(c[0] == "GET" for c in fake.calls)                      # 돈 드는 호출이 없다
-
-    team.update_provider(ids["Gemini"], env_key="NOT_SET_ANYWHERE")
-    out = runner.check_provider(team, ids["Gemini"], fake)
-    assert not out["ok"] and "NOT_SET_ANYWHERE" in out["message"]
-
-    denied = Fake({"/models": (401, json.dumps({"error": {"message": "invalid"}}))})
-    assert "키가 맞지 않" in runner.check_provider(team, ids["Grok"], denied)["message"]
 
 
-def test_모델이_비면_목록을_알려_준다(store, keys):
-    pid = store.add_provider("Gemini", env_key="GEMINI_API_KEY", tasks="요약")
-    out = runner.check_provider(store, pid, Fake())
-    assert out["ok"] and "g-1" in out["message"]
-    assert store.provider(pid)["status"] == "nomodel"
-    with pytest.raises(engines.EngineError, match="모델"):
-        engines.ask(store.provider(pid), "", "x", transport=Fake())
 
 
 def test_주소는_https_만(store):
@@ -412,19 +342,6 @@ def test_예전_저장소_파일을_열어도_칸이_붙는다(tmp_path):
     assert Store(path).providers()[0]["api_kind"] == ""
 
 
-def test_화면에서_지시서를_고치고_확인한다(program, monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", SECRET)
-    monkeypatch.setattr(engines, "_http", Fake())
-    handle = load_handler(program)
-    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
-    assert go("provider_edit", provider="2 — Gemini").startswith("error=")
-    assert go("provider_edit", provider="2 — Gemini", model="g-1", daily_limit="3").startswith("saved=")
-    assert go("provider_check", provider="2 — Gemini").startswith("saved=")
-    out = go("command", text="값 확인", task="단순 정보 확인", provider="알아서 (담당표대로)")
-    assert out.startswith("saved=") and "Gemini" in out
-    con = _console(program)
-    runs_tab = next(t for t in con.tabs if t.key == "runs")
-    assert any("제미나이 답" in line for p in runs_tab.panels for line in p.lines)
 
 
 # ═════════════════════════════════════════════ 3단계 — 루틴 예약 실행
@@ -550,24 +467,6 @@ def test_루틴_안의_하루_한도도_센다(morning):
     assert sum("generateContent" in c[1] for c in fake.calls) == 1
 
 
-def test_화면에서_루틴을_다룬다(program, monkeypatch):
-    monkeypatch.setenv("ROUTINE_HUB_SYNC", "1")
-    monkeypatch.setenv("GEMINI_API_KEY", SECRET)
-    monkeypatch.setattr(engines, "_http", Fake())
-    handle = load_handler(program)
-    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
-    go("provider_edit", provider="2 — Gemini", model="g-1")
-    assert go("routine_add", name="틀린 시각", cadence="매일", at="아침", task1="요약").startswith("error=")
-    assert go("routine_add", name="값 살피기", cadence="매일", at="10:00", task1="단순 정보 확인",
-              step1_ai="Gemini", deliver="텔레그램").startswith("saved=")
-    out = go("routine_do", routine="4 — 값 살피기", what="지금 돌리기")
-    assert out.startswith("saved=") and "끝" in out
-    assert go("tick").startswith("saved=")
-    assert go("routine_do", routine="4 — 값 살피기", what="지우기").startswith("saved=")
-    assert go("routine_do", routine="4 — 값 살피기", what="지우기").startswith("error=")
-    con = _console(program)
-    table = next(t for t in con.tabs if t.key == "routines").panels[0].table
-    assert "다음 차례" in table.headers
 
 
 def test_명령줄_깨우기(tmp_path, monkeypatch, capsys):
@@ -578,7 +477,7 @@ def test_명령줄_깨우기(tmp_path, monkeypatch, capsys):
 
 
 # ═════════════════════════════════════════════ 4단계 — 쓴 돈·예산 한도·승인함 본문·고쳐서 다시
-from routine_hub.store import cost_of, needs_price  # noqa: E402
+
 
 
 def _priced(store, name, **prices):
@@ -587,70 +486,18 @@ def _priced(store, name, **prices):
     return pid
 
 
-def test_쓴_돈은_토큰_곱하기_적어_둔_단가(team):
-    _priced(team, "Claude", won_in=1_000_000, won_out=2_000_000)      # 토큰 1개에 1원·2원
-    runner.run_command(team, "한 줄", "글쓰기", transport=Fake())       # 가짜 Claude: 입력 5 · 출력 2
-    assert team.runs()[0]["cost_won"] == 9
-    assert team.spent_month("Claude") == 9 and team.spent_month() == 9
-    assert team.counts()["spent"] == 9
 
 
-def test_단가를_안_적으면_0원이고_화면이_알린다(team, program):
-    runner.run_command(team, "한 줄", "글쓰기", transport=Fake())
-    assert team.spent_month() == 0
-    claude = next(p for p in team.providers() if p["name"] == "Claude")
-    assert needs_price(claude) and cost_of(claude, 1000, 1000) == 0
-    con = _console(program)                                          # 예시 AI 는 유료인데 단가가 비어 있다
-    costs = next(p for t in con.tabs if t.key == "runs" for p in t.panels if p.key == "costs")
-    assert any("단가를 안 적은" in n.title for n in costs.notes)
 
 
-def test_단가만_고치면_연결_상태는_그대로(team):
-    pid = _priced(team, "Claude")
-    team.set_provider_status(pid, "ok")
-    team.update_provider(pid, won_in="4,200")
-    row = team.provider(pid)
-    assert row["status"] == "ok" and row["won_in"] == 4200
-    with pytest.raises(StoreError):
-        team.update_provider(pid, won_in="비쌈")
 
 
-def test_실패한_호출은_돈으로_세지_않는다(team):
-    _priced(team, "Gemini", won_in=1_000_000, won_out=1_000_000)
-    fake = Fake({"generateContent": (500, "{}")})
-    runner.run_command(team, "줄여 줘", "요약", transport=fake)
-    assert team.spent_month("Gemini") == 0
 
 
-def test_월_예산에_닿으면_유료는_멈추고_무료는_돈다(team):
-    _priced(team, "Claude", won_in=1_000_000, won_out=1_000_000)      # 한 번에 7원
-    team.set_setting("monthly_budget_won", "7")
-    fake = Fake()
-    assert runner.run_command(team, "하나", "글쓰기", transport=fake)["status"] == "ok"
-    out = runner.run_command(team, "둘", "글쓰기", transport=fake)
-    assert out["status"] == "failed" and "월 예산" in out["message"]
-    assert sum("/v1/messages" in c[1] for c in fake.calls) == 1       # 두 번째는 부르지도 않았다
-    team.add_provider("무료 글쟁이", plan="free", env_key="XAI_API_KEY", model="f-1", tasks="글쓰기",
-                      base_url="https://free.example/v1")
-    out = runner.run_command(team, "셋", "글쓰기", transport=fake)
-    assert out["status"] == "ok" and out["provider"] == "무료 글쟁이"
 
 
-def test_AI_별_월_한도는_그_AI_만_멈춘다(team):
-    pid = _priced(team, "Gemini", won_in=1_000_000, won_out=1_000_000)   # 한 번에 10원
-    team.update_provider(pid, monthly_won=10)
-    fake = Fake()
-    assert runner.run_command(team, "하나", "요약", transport=fake)["provider"] == "Gemini"
-    out = runner.run_command(team, "둘", "요약", transport=fake)
-    assert out["provider"] == "Claude" and "월 10원 한도" in team.runs()[0]["note"]
 
 
-def test_루틴은_단계마다_쓴_돈을_더한다(morning):
-    store, rid = morning
-    _priced(store, "Gemini", won_in=1_000_000, won_out=1_000_000)       # 10원
-    _priced(store, "Claude", won_in=1_000_000, won_out=1_000_000)       # 7원
-    runner.run_routine(store, rid, transport=Fake())
-    assert store.runs()[0]["cost_won"] == 17 and store.spent_month() == 17
 
 
 def test_고쳐서_다시는_새_초안을_승인함에_넣는다(team):
@@ -681,46 +528,10 @@ def test_고쳐서_다시가_막히면_초안은_그대로(team):
         runner.redo(team, old["id"], "더 짧게", by="홍길동", transport=Fake())  # 이미 승인한 것
 
 
-def test_화면에서_본문을_보고_고쳐서_다시_승인한다(program, monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
-    monkeypatch.setattr(engines, "_http", Fake())
-    handle = load_handler(program)
-    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
-    assert go("clear_examples").startswith("saved=")
-    assert go("provider_add", name="Claude", env_key="ANTHROPIC_API_KEY", model="c-1", tasks="글쓰기",
-              won_in="1000000", won_out="1000000").startswith("saved=")
-    assert go("command", text="소개 글", task="글쓰기", provider="알아서 (담당표대로)").startswith("saved=")
-
-    def tab(key):
-        return next(t for t in _console(program).tabs if t.key == key)
-
-    bodies = [p for p in tab("approvals").panels if p.key.startswith("wait_body_")]
-    assert len(bodies) == 1 and any("클로드 답" in line for line in bodies[0].lines)
-    first = bodies[0].key.rsplit("_", 1)[1]
-    assert go("decide", item=f"{first} — 소개 글", decision="고쳐서 다시", by="", note="짧게").startswith("error=")
-    assert go("decide", item=f"{first} — 소개 글", decision="고쳐서 다시", by="홍길동", note="").startswith("error=")
-    out = go("decide", item=f"{first} — 소개 글", decision="고쳐서 다시", by="홍길동", note="짧게")
-    assert out.startswith("saved=") and "다시 만들었습니다" in out
-    second = [p for p in tab("approvals").panels if p.key.startswith("wait_body_")][0].key.rsplit("_", 1)[1]
-    assert second != first
-    assert not [p for p in tab("queue").panels if p.key.startswith("queue_body_")]
-    assert go("decide", item=f"{second} — 소개 글", decision="승인", by="홍길동").startswith("saved=")
-    queued = [p for p in tab("queue").panels if p.key.startswith("queue_body_")]
-    assert len(queued) == 1 and "홍길동" in queued[0].intro
-    stat = next(s for s in _console(program).stats if s.label == "이번 달 쓴 돈")
-    assert stat.value == "14원"                         # 7원 × 두 번
 
 
-def test_본문은_다섯_건까지만_펼친다(team, program):
-    import webui as hub_ui  # noqa: F401 — load_handler 가 올린 모듈
-    for n in range(7):
-        team.add_approval(f"글 {n}", "본문")
-    panels = hub_ui._body_panels(team.approvals("draft"), "wait")
-    assert len(panels) == 6 and "2건" in panels[-1].title
 
 
-def test_4단계가_끝났다고_적혀_있다():
-    assert STAGES[4].state == DONE
 
 
 # ═════════════════════════════════════════════ 5단계 — 웹 명령 (읽기·비교·표·변화 확인·검색)
@@ -923,42 +734,10 @@ def test_루틴_단계의_주소를_못_읽으면_거기서_멈춘다(scout, net
     assert scout.runs()[0]["status"] == "failed"
 
 
-def test_화면에서_웹_명령을_보낸다(program, monkeypatch, net):
-    monkeypatch.setenv("GEMINI_API_KEY", SECRET)
-    monkeypatch.setattr(engines, "_http", Fake())
-    monkeypatch.setattr(web, "_http", net)
-    handle = load_handler(program)
-    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
-    assert go("provider_edit", provider="2 — Gemini", model="g-1").startswith("saved=")
-    out = go("web", mode="비교 표", urls="https://shop.example/a\nhttps://shop.example/b", ask="값",
-             provider="알아서 (담당표대로)")
-    assert out.startswith("saved=") and "Gemini" in out
-    first = _console(program).tabs[0]
-    assert first.key == "command"                                    # 보낸 뒤 돌아오는 첫 탭에 답이 보인다
-    assert any("제미나이 답" in line for p in first.panels for line in p.lines)
-    assert go("web", mode="변화 확인", urls="https://shop.example/a", ask="",
-              provider="알아서 (담당표대로)").startswith("saved=")
-    first = _console(program).tabs[0]
-    pages = next(p for p in first.panels if p.key == "pages")
-    assert pages.table.rows[0][1] == "https://shop.example/a"
-    assert go("page_forget", url="https://shop.example/a").startswith("saved=")
-    assert go("routine_add", name="살피기", cadence="매일", at="09:00", task1="변화 확인",
-              prompt1="주소 없음").startswith("error=")
-    assert go("routine_add", name="살피기", cadence="매일", at="09:00", task1="변화 확인",
-              prompt1="https://shop.example/a").startswith("saved=")
 
 
-def test_5단계가_끝났다고_적혀_있다():
-    assert STAGES[5].state == DONE
 
 
-def test_답의_마크다운_표는_진짜_표로_보인다(team, program):
-    import webui as hub_ui
-    got = hub_ui._answer("견준 결과입니다.\n\n| 항목 | 가 | 나 |\n|---|---|---|\n| 값 | 1원 | 2원 |\n| 무게 | 1kg |\n\n출처: a")
-    assert got["table"].headers == ["항목", "가", "나"]
-    assert got["table"].rows == [["값", "1원", "2원"], ["무게", "1kg", ""]]
-    assert got["lines"] == ["견준 결과입니다.", "출처: a"]
-    assert "table" not in hub_ui._answer("표가 없는 글 | 하나")
 
 
 # ═════════════════════════════════════════════ 6단계 — Claude 연결 문 (MCP)
@@ -1026,23 +805,6 @@ def test_틀린_루틴은_까닭을_말하고_안_만든다(team, args):
     assert bad and text and team.routines() == []
 
 
-def test_말로_시킨_일도_같은_길을_간다(scout, net):
-    fake = Fake()
-    text, bad = _tool(scout, "command", {"text": "오늘 날짜", "task": "단순 정보 확인"}, transport=fake)
-    assert not bad and "제미나이 답" in text
-    assert scout.runs()[0]["source"] == "Claude"
-    text, bad = _tool(scout, "command", {"text": "소개 글", "task": "글쓰기"}, transport=fake)
-    assert "승인함" in text and len(scout.approvals("draft")) == 1 and scout.publish_queue() == []
-    text, bad = _tool(scout, "web", {"mode": "compare", "ask": "값",
-                                     "urls": ["https://shop.example/a", "https://shop.example/b"]},
-                      transport=fake, fetcher=net)
-    assert not bad and "10,000" in _sent(fake)
-    text, bad = _tool(scout, "web", {"mode": "read", "urls": ["https://shop.example/none"]}, transport=fake, fetcher=net)
-    assert "열지 못" in text                                      # 못 읽은 까닭이 글로 돌아온다
-    scout.set_setting("monthly_budget_won", "1")
-    scout.add_cost("Claude", 5)
-    text, _ = _tool(scout, "command", {"text": "글", "task": "글쓰기"}, transport=fake)
-    assert "월 예산" in text                                 # 문으로 와도 한도는 그대로
 
 
 def test_승인함은_보기만_하고_승인은_화면을_안내한다(team):
@@ -1123,15 +885,8 @@ def test_웹_문은_열쇠가_맞아야_듣는다(store):
         server.shutdown()
 
 
-def test_화면이_문을_안내한다(program):
-    links = next(t for t in _console(program).tabs if t.key == "links")
-    panel = next(p for p in links.panels if p.key == "door")
-    assert len(panel.table.rows) == len(door.TOOLS)
-    assert any("못 하게" in n.title for n in panel.notes)
 
 
-def test_6단계가_끝났다고_적혀_있다():
-    assert STAGES[6].state == DONE
 
 
 # ═════════════════════════════════════════════ 7단계 — PC 문(Aside·확장)·주소 호출·텔레그램
@@ -1329,16 +1084,6 @@ def test_루틴이_끝나면_알리고_화면에서_누른_것은_알리지_않�
     assert all(BOT not in text for _, text in phone.sent)
 
 
-def test_예산에_닿으면_한_달에_한_번만_알린다(morning, bot, monkeypatch):
-    store, rid = morning
-    store.set_setting("telegram_chat", "777")
-    store.set_setting("monthly_budget_won", "1")
-    store.add_cost("Claude", 5)
-    phone = Phone()
-    monkeypatch.setattr(notify, "_http", phone)
-    runner.run_routine(store, rid, transport=Fake())
-    runner.run_routine(store, rid, transport=Fake())
-    assert sum("예산" in text and text.startswith("💰") for _, text in phone.sent) == 1
 
 
 def test_텔레그램_명령은_정해_둔_대화방_것만_듣는다(morning, bot):
@@ -1369,31 +1114,8 @@ def test_토큰이_없으면_아무_것도_부르지_않는다(store, monkeypatc
     assert "TELEGRAM_BOT_TOKEN" in notify.ready(store)
 
 
-def test_화면에서_PC_할_일과_텔레그램을_다룬다(program, monkeypatch, bot):
-    phone = Phone()
-    monkeypatch.setattr(notify, "_http", phone)
-    monkeypatch.setattr(engines, "_http", Fake())
-    handle = load_handler(program)
-    go = lambda action, **form: handle(program, {}, action, form)  # noqa: E731
-    assert go("telegram", telegram_chat="글자", test="on").startswith("error=")
-    assert go("telegram", telegram_chat="777", test="on").startswith("saved=") and phone.sent[0][0] == "777"
-    assert go("command", text="이 문장을 영어로", task="번역", provider="알아서 (담당표대로)").startswith("saved=")
-    con = _console(program)
-    jobs = next(p for t in con.tabs if t.key == "queue" for p in t.panels if p.key == "pc_jobs")
-    assert jobs.table.rows[0][5] == "기다림"
-    job = jobs.table.rows[0][0]
-    assert go("pc_job", job=f"{job} — x", what="결과 넣기", result="").startswith("error=")
-    assert go("pc_job", job=f"{job} — x", what="결과 넣기", result="This.").startswith("saved=")
-    assert go("settings", monthly_budget_won="1000", ai_label="on", publish_per_day="99").startswith("error=")
-    assert go("settings", monthly_budget_won="1000", ai_label="on", publish_per_day="2").startswith("saved=")
-    links = next(t for t in _console(program).tabs if t.key == "links")
-    aside = next(p for p in links.panels if p.key == "link_aside")
-    assert any("남은 편수 2편" in n.title for n in aside.notes)
-    assert all("에서 연결됩니다" not in n.title for p in links.panels for n in p.notes)
 
 
-def test_7단계가_끝났다고_적혀_있다():
-    assert STAGES[7].state == DONE
 
 
 # ═════════════════════════════════════════════ 8단계: 클라우드에 올리기
@@ -1525,3 +1247,527 @@ def test_너무_큰_요청은_받지_않는다(cloud):
     client, _ = cloud
     assert client.post(f"/hook/{PC_KEY}/command", content=b"x" * 1_000_001,
                        headers={"Content-Type": "text/plain"}).status_code == 413
+
+
+# ═════════════════════════════════════════════ 개편: 작업 공간 · 이용 한도 · 키 금고 · 새 화면
+from routine_hub import catalog, space, vault  # noqa: E402
+from routine_hub.store import MEMBER_PRESETS, USAGE_PRESETS  # noqa: E402
+
+VAULT_KEY = "v" * 32        # 시험용 가짜 금고 열쇠 (진짜 값이 아니다)
+REAL_LOOKING = "sk-test-not-a-real-key-000111222"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """장부 자리를 임시 폴더로. 사장님 장부(hub.db)와 작업 공간(ws/)이 그 아래에 생긴다."""
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(tmp_path / "hub.db"))
+    monkeypatch.setenv(vault.ENV, VAULT_KEY)
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
+    return tmp_path
+
+
+def _owner_ai(store, fake_key=True):
+    pid = store.add_provider("Gemini", model="g-1", tasks="단순 정보 확인, 요약, 글쓰기", brand="gemini")
+    if fake_key:
+        store.set_provider_key(pid, REAL_LOOKING)
+    return pid
+
+
+# ───────────────────────────────────────────── 작업 공간: 사람마다 장부가 따로
+def test_고객_두_명은_서로의_것을_보지_못한다(home):
+    owner = Store()
+    _owner_ai(owner)
+    a = space.open_store(space.Who(space.CLIENT, 11, "가 고객", 0))
+    b = space.open_store(space.Who(space.CLIENT, 12, "나 고객", 0))
+    assert a.path != b.path != owner.path
+
+    a.add_routine("가의 루틴", at="08:00", steps=[{"task": "요약"}], needs_approval=False)
+    runner.run_command(a, "가의 비밀 글", "글쓰기", transport=Fake())
+    a.add_favorite("가의 자주 쓰는 말")
+
+    assert [r["name"] for r in a.routines()] == ["가의 루틴"]
+    assert len(a.approvals("draft")) == 1 and a.runs()
+    # 나 고객과 사장님 장부에는 아무것도 없다 — 루틴·승인함·기록·자주 쓰는 명령 모두
+    for other in (b, owner):
+        assert other.routines() == [] and other.approvals() == [] and other.runs() == []
+        assert other.favorites() == [] and other.publish_queue() == []
+    # 사용량도 따로 센다
+    assert a.my_usage()[0] == 1 and b.my_usage()[0] == 0
+
+
+def test_고객은_AI_를_빌려_쓰지만_바꾸지는_못한다(home):
+    owner = Store()
+    pid = _owner_ai(owner)
+    guest = space.open_store(space.Who(space.CLIENT, 21, "손님", 0))
+    assert [p["name"] for p in guest.providers()] == ["Gemini"]          # 사장님 AI 가 보인다(이름만 쓴다)
+    for change in (lambda: guest.add_provider("몰래"), lambda: guest.delete_provider(pid),
+                   lambda: guest.update_provider(pid, instructions="x"),
+                   lambda: guest.set_provider_key(pid, REAL_LOOKING), lambda: guest.set_duty("요약", "Gemini")):
+        with pytest.raises(StoreError):
+            change()
+    assert len(owner.providers()) == 1
+
+
+def test_운영자는_자기_장부와_자기_AI_를_쓴다(home):
+    owner = Store()
+    _owner_ai(owner)
+    operator = space.open_store(space.Who(space.OPERATOR, 30, "학원", 30))
+    assert operator.providers() == []                                     # 사장님 AI 를 물려받지 않는다
+    operator.add_provider("Claude", model="c-1", tasks="글쓰기", brand="claude")
+    student = space.open_store(space.Who(space.CLIENT, 31, "수강생", 30))
+    assert [p["name"] for p in student.providers()] == ["Claude"]         # 수강생은 운영자의 AI 를 쓴다
+    assert [p["name"] for p in owner.providers()] == ["Gemini"]
+
+
+def test_깨우기는_모든_작업_공간을_돈다(home):
+    owner = Store()
+    _owner_ai(owner)
+    guest = space.open_store(space.Who(space.CLIENT, 41, "손님", 0))
+    guest.add_routine("손님 루틴", at="08:00", steps=[{"task": "요약"}], needs_approval=False)
+    stores = space.all_stores()
+    assert {s.path.name for s in stores} == {"hub.db", "k41.db"}
+    again = next(s for s in stores if s.path.name == "k41.db")
+    assert again.pool is not None and again.member == 41                  # 다시 열어도 빌려 쓰는 장부가 물린다
+
+
+# ───────────────────────────────────────────── 고객 이용 한도
+def test_고객_한도에_닿으면_멈추고_다_썼다고_말한다(home):
+    owner = Store()
+    _owner_ai(owner)
+    owner.set_member(51, name="손님", monthly_limit=2)
+    guest = space.open_store(space.Who(space.CLIENT, 51, "손님", 0))
+    fake = Fake()
+    assert runner.run_command(guest, "하나", "요약", transport=fake)["status"] == "ok"
+    assert runner.run_command(guest, "둘", "요약", transport=fake)["status"] == "ok"
+    calls = len(fake.calls)
+    out = runner.run_command(guest, "셋", "요약", transport=fake)
+    assert out["status"] == "failed" and "한도" in out["message"] and "다 썼어요" in out["message"]
+    assert len(fake.calls) == calls                                       # AI 를 부르지 않았다
+    assert guest.my_usage() == (2, 2)
+    # 다른 고객과 사장님은 그대로 쓴다
+    other = space.open_store(space.Who(space.CLIENT, 52, "다른 손님", 0))
+    assert runner.run_command(other, "넷", "요약", transport=fake)["status"] == "ok"
+    assert runner.run_command(owner, "다섯", "요약", transport=fake)["status"] == "ok"
+
+
+def test_고객_한도는_프리셋을_따르고_사람마다_바꿀_수_있다(home):
+    owner = Store()
+    assert owner.member_limit(61) == MEMBER_PRESETS["보통"]
+    owner.set_setting("member_preset", "아껴 쓰기")
+    assert owner.member_limit(61) == MEMBER_PRESETS["아껴 쓰기"]
+    owner.set_member(61, monthly_limit=7)
+    assert owner.member_limit(61) == 7 and owner.member_limit(62) == MEMBER_PRESETS["아껴 쓰기"]
+    owner.set_member(61, monthly_limit=0)
+    assert owner.member_limit(61) == 0                                    # 0 = 제한 없음
+
+
+# ───────────────────────────────────────────── 사용량은 횟수로 (돈 없음)
+def test_AI_한도는_횟수이고_닿으면_다음_AI_로_넘긴다(home):
+    store = Store()
+    first = store.add_provider("Gemini", model="g-1", tasks="요약", daily_limit=1, brand="gemini")
+    second = store.add_provider("Claude", model="c-1", tasks="요약", brand="claude")
+    for pid in (first, second):
+        store.set_provider_key(pid, REAL_LOOKING)
+    store.set_duty("요약", "Gemini", "Claude")
+    fake = Fake()
+    assert runner.run_command(store, "하나", "요약", transport=fake)["provider"] == "Gemini"
+    assert runner.run_command(store, "둘", "요약", transport=fake)["provider"] == "Claude"   # 한도에 닿아 넘겼다
+    assert store.calls_today("Gemini") == 1 and store.counts()["calls_today"] == 2
+
+
+def test_한도_프리셋_셋과_직접_입력(home):
+    store = Store()
+    pid = store.add_provider("Gemini", model="g-1", tasks="요약")
+    assert store.limits_of(store.provider(pid)) == USAGE_PRESETS["보통"]
+    store.set_setting("usage_preset", "넉넉")
+    assert store.limits_of(store.provider(pid)) == USAGE_PRESETS["넉넉"]
+    store.update_provider(pid, daily_limit=3, monthly_limit=9)
+    assert store.limits_of(store.provider(pid)) == (3, 9)
+
+
+def test_돈_설정과_단가는_없어졌다(home):
+    store = Store()
+    assert "monthly_budget_won" not in store.settings()
+    with pytest.raises(StoreError):
+        store.set_setting("monthly_budget_won", "50000")
+    assert not hasattr(store, "spent_month") and "spent" not in store.counts()
+
+
+def test_공급사가_알려_준_남은_한도를_읽는다():
+    assert engines.read_quota({"anthropic-ratelimit-requests-remaining": "48",
+                               "anthropic-ratelimit-requests-limit": "50"})
+    assert engines.read_quota({"X-RateLimit-Remaining-Requests": "9", "x-ratelimit-limit-requests": "10"})
+    assert engines.read_quota({"content-type": "application/json"}) == ""
+
+
+def test_응답_머리에_남은_한도가_오면_카드에_적어_둔다(home):
+    store = Store()
+    pid = store.add_provider("Claude", model="c-1", tasks="글쓰기", brand="claude")
+    store.set_provider_key(pid, REAL_LOOKING)
+
+    def transport(method, url, headers, body):
+        return 200, json.dumps({"content": [{"type": "text", "text": "답"}],
+                                "usage": {"input_tokens": 1, "output_tokens": 1}}), \
+            {"anthropic-ratelimit-requests-remaining": "48", "anthropic-ratelimit-requests-limit": "50"}
+    runner.run_command(store, "한 줄", "글쓰기", transport=transport)
+    assert "48" in store.provider(pid)["quota_seen"]
+
+
+# ───────────────────────────────────────────── 키 금고
+def test_키는_잠가서_넣고_장부에_맨글자로_남지_않는다(home):
+    store = Store()
+    pid = store.add_provider("Claude", model="c-1", tasks="글쓰기")
+    store.set_provider_key(pid, REAL_LOOKING)
+    assert store.provider_key(pid) == REAL_LOOKING
+    assert REAL_LOOKING.encode() not in store.path.read_bytes()
+    row = store.provider(pid)
+    assert row["has_key"] and REAL_LOOKING not in json.dumps(row, ensure_ascii=False)
+
+
+def test_금고_열쇠가_바뀌면_못_풀고_빈_글자를_준다(home, monkeypatch):
+    store = Store()
+    pid = store.add_provider("Claude", model="c-1", tasks="글쓰기")
+    store.set_provider_key(pid, REAL_LOOKING)
+    monkeypatch.setenv(vault.ENV, "w" * 32)
+    assert store.provider_key(pid) == ""
+
+
+def test_클라우드에서_금고_열쇠가_없으면_키를_받지_않는다(home, monkeypatch):
+    monkeypatch.delenv(vault.ENV, raising=False)
+    monkeypatch.setenv("GCS_BUCKET", "bucket-for-test")
+    assert not vault.ready() and "cloud.sh" in vault.why_not()
+    store = Store()
+    pid = store.add_provider("Claude", model="c-1", tasks="글쓰기")
+    with pytest.raises(StoreError):
+        store.set_provider_key(pid, REAL_LOOKING)
+
+
+def test_넣어_둔_키로_AI_를_부른다(home):
+    store = Store()
+    _owner_ai(store)
+    fake = Fake()
+    assert runner.run_command(store, "오늘 날짜", "단순 정보 확인", transport=fake)["status"] == "ok"
+    assert fake.calls[-1][2]["x-goog-api-key"] == REAL_LOOKING
+
+
+def test_키가_없으면_연결_화면으로_안내하고_환경변수_이름은_말하지_않는다(home):
+    store = Store()
+    pid = store.add_provider("Gemini", model="g-1", tasks="요약")
+    out = runner.run_command(store, "줄여 줘", "요약", transport=Fake())
+    assert out["status"] == "failed" and "연결 화면" in out["message"] and "API_KEY" not in out["message"]
+    assert not runner.check_provider(store, pid, transport=Fake())["ok"]
+
+
+def test_연결_확인이_모델을_알아서_고른다(home):
+    store = Store()
+    pid = store.add_provider("Gemini", tasks="요약", brand="gemini")
+    store.set_provider_key(pid, REAL_LOOKING)
+    out = runner.check_provider(store, pid, transport=Fake())
+    assert out["ok"] and store.provider(pid)["model"] in ("g-1", "g-img") and store.provider(pid)["status"] == "ok"
+
+
+def test_모델은_목록에_있는_것만_고른다():
+    brand = catalog.BRANDS["claude"]
+    assert catalog.pick_model(brand, ["claude-x-haiku", "claude-x-sonnet"]) == "claude-x-sonnet"
+    assert catalog.pick_model(brand, ["something-else"]) == "something-else"
+    assert catalog.pick_model(brand, []) == ""
+
+
+def test_담당표_한_줄로_맡는_AI_와_막히면_넘길_AI_를_정한다(home):
+    store = Store()
+    for name in ("Gemini", "Claude"):
+        store.set_provider_key(store.add_provider(name, model="m-1", tasks="요약"), REAL_LOOKING)
+    store.set_duty("번역", "Claude", "Gemini")
+    assert store.pick("번역") == "Claude" and store.duty()["번역"] == ("Claude", "Gemini")
+    assert [p["name"] for p in runner.lineup(store, "번역")][:2] == ["Claude", "Gemini"]
+
+
+def test_작업_공간_장부도_버킷에_따로_올라가고_되살아난다(tmp_path, monkeypatch):
+    monkeypatch.setenv("GCS_BUCKET", "bucket-for-test")
+    monkeypatch.setenv("GCS_PREFIX", "mine")
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(tmp_path / "a" / "hub.db"))
+
+    class ListBucket(Bucket):
+        def list_blobs(self, name, prefix=""):
+            return [type("B", (), {"name": k}) for k in self.files if k.startswith(prefix)]
+
+    bucket = ListBucket()
+    Store().add_routine("사장님 루틴", at="08:00", steps=[{"task": "요약"}], needs_approval=False)
+    guest = Store(space.ws_path(71))
+    guest.add_routine("손님 루틴", at="08:00", steps=[{"task": "요약"}], needs_approval=False)
+    assert keep.save(client=bucket) and keep.save(guest.path, client=bucket)
+    assert sorted(bucket.files) == ["mine/routine-hub/hub.db", "mine/routine-hub/ws/k71.db"]
+
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(tmp_path / "b" / "hub.db"))     # 잠들었다 깨어난 새 디스크
+    assert keep.restore_all(client=bucket) == 2
+    assert [r["name"] for r in Store(space.ws_path(71)).routines()] == ["손님 루틴"]
+    assert [r["name"] for r in Store().routines()] == ["사장님 루틴"]
+
+
+# ───────────────────────────────────────────── 새 화면 (대시보드 위)
+OWNER_PAGES = ["home", "command", "routines", "review", "records", "connect", "settings", "members", "help"]
+HIDE_FROM_CLIENT = ["환경변수", "토큰", "MCP", "사장님 PC", "서버 비밀 저장소", "월 예산", "단가", "접속키",
+                    "API_KEY", "hub.db", "원 /", "쓴 돈", "키 금고"]
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    """대시보드 + 17번 새 화면. (사장님 client, 사람을 들여보내는 함수, 대시보드 DB 경로)"""
+    from fastapi.testclient import TestClient
+
+    from core.keyauth import KeyAuth
+    from dashboard.app import create_app
+
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(tmp_path / "hub.db"))
+    monkeypatch.setenv("ROUTINE_HUB_SYNC", "1")
+    monkeypatch.setenv(vault.ENV, VAULT_KEY)
+    monkeypatch.setenv("DASHBOARD_ACCESS_CODE", "test-code-1")
+    monkeypatch.delenv("GCS_BUCKET", raising=False)
+    monkeypatch.delenv("ROUTINE_HUB_MCP_TOKEN", raising=False)
+    monkeypatch.delenv("ROUTINE_HUB_HOOK_TOKEN", raising=False)
+    monkeypatch.setattr(engines, "_http", Fake())                # 화면에서 부르는 AI 도 가짜
+    dash = tmp_path / "dash.db"
+    app = create_app(dash)
+    boss = TestClient(app, follow_redirects=False)
+    boss.post("/login", data={"code": "test-code-1"})
+    auth = KeyAuth(str(dash))
+
+    def enter(name: str, role: str = "client", issued_by=None):
+        issued = auth.issue_set(name, f"{name}@example.com", program_id="routine-hub", role=role,
+                                issued_by=issued_by)
+        token, _ = auth.authenticate(issued.primary, next(iter(issued.secondary.values())),
+                                     program_id="routine-hub")
+        person = TestClient(app, follow_redirects=False)
+        person.cookies.set("ckey_routine_hub", token)
+        return person, issued.primary_id
+
+    return boss, enter, tmp_path
+
+
+def _post(client, base, action, **form):
+    form.setdefault("_back", "home")
+    return client.post(f"{base}/do/{action}", data=form)
+
+
+BOSS, DOOR = "/routine", "/c/routine-hub/app"
+
+
+def test_사장님_화면은_접속_코드_없이는_안_열린다(site):
+    from fastapi.testclient import TestClient
+    boss, _, _ = site
+    stranger = TestClient(boss.app, follow_redirects=False)
+    assert stranger.get("/routine/home").status_code in (302, 303, 307)
+    assert stranger.post("/routine/do/clear_examples").status_code in (302, 303, 307, 401)
+    assert stranger.get(f"{DOOR}/home").headers["location"] == "/c/routine-hub"      # 키 없는 사람은 문으로
+
+
+@pytest.mark.parametrize("page", OWNER_PAGES)
+def test_사장님_화면_아홉_장이_뜬다(site, page):
+    boss, _, _ = site
+    got = boss.get(f"{BOSS}/{page}")
+    assert got.status_code == 200 and "AI 루틴" in got.text
+    assert "예시" in got.text and got.text.count('class="banner warn"') == 1          # 예시 경고는 배너 하나
+
+
+def test_메뉴는_일곱_개다(site):
+    boss, enter, _ = site
+    guest, _ = enter("손님")
+    assert boss.get(f"{BOSS}/home").text.count('<span class="ic">') == 7
+    assert guest.get(f"{DOOR}/home").text.count('<span class="ic">') == 6             # 고객은 연결·설정 대신 도움말
+
+
+def test_고객_두_명은_화면에서도_서로의_것을_보지_못한다(site):
+    boss, enter, _ = site
+    Store().clear_examples()
+    _owner_ai(Store())
+    a, _ = enter("가 고객")
+    b, _ = enter("나 고객")
+    _post(a, DOOR, "routine_new", name="가만 아는 루틴", when="morning", step0="요약", prompt0="x", _back="routines")
+    _post(a, DOOR, "command", text="가만 아는 글감", task="글쓰기", _back="command")
+    for page in ("home", "routines", "review", "records", "command"):
+        mine, theirs, owners = (c.get(f"{base}/{page}").text for c, base in ((a, DOOR), (b, DOOR), (boss, BOSS)))
+        assert "가만 아는" not in theirs and "가만 아는" not in owners, page
+    assert "가만 아는 루틴" in a.get(f"{DOOR}/routines").text
+    assert "가만 아는 글감" in a.get(f"{DOOR}/review").text
+    # 사장님 화면에는 고객이 쓴 횟수만 보인다
+    members = boss.get(f"{BOSS}/members").text
+    assert "가 고객" in members and "이번 달 1" in members and "가만 아는" not in members
+
+
+def test_고객_화면에는_숨길_것이_없다(site):
+    boss, enter, _ = site
+    Store().clear_examples()
+    _owner_ai(Store())
+    guest, _ = enter("손님")
+    for page in ("home", "command", "routines", "review", "records", "help"):
+        text = guest.get(f"{DOOR}/{page}").text
+        assert guest.get(f"{DOOR}/{page}").status_code == 200
+        for word in HIDE_FROM_CLIENT + [REAL_LOOKING]:
+            assert word not in text, f"{page} 에 «{word}»"
+    for page in ("connect", "settings", "members"):                                   # 주소를 쳐도 홈으로
+        assert guest.get(f"{DOOR}/{page}").headers["location"] == f"{DOOR}/home"
+
+
+def test_고객은_주소를_쳐도_관리_동작을_못_한다(site):
+    boss, enter, _ = site
+    Store().clear_examples()
+    pid = _owner_ai(Store())
+    guest, key_id = enter("손님")
+    for action, form in (("provider_add", dict(brand="claude", how="pc")), ("provider_delete", dict(id=pid)),
+                         ("provider_edit", dict(id=pid, instructions="x")), ("usage_preset", dict(preset="넉넉")),
+                         ("member_limit", dict(key_id=key_id, limit=0)), ("member_preset", dict(preset="넉넉")),
+                         ("ai_label", {}), ("publish_per_day", dict(value=20)), ("tick", {}), ("telegram", dict(chat="1"))):
+        where = _post(guest, DOOR, action, **form).headers["location"]
+        assert "err=" in where, action
+    owner = Store()
+    assert [p["name"] for p in owner.providers()] == ["Gemini"]
+    assert owner.settings()["usage_preset"] == "보통" and owner.settings()["ai_label"] == "1"
+    assert owner.member_limit(key_id) == MEMBER_PRESETS["보통"]
+
+
+def test_사장님이_고객_한도를_정하면_고객_화면이_다_썼다고_말한다(site):
+    boss, enter, _ = site
+    Store().clear_examples()
+    _owner_ai(Store())
+    guest, key_id = enter("손님")
+    assert "err=" not in _post(boss, BOSS, "member_limit", key_id=key_id, limit="-1", custom="1").headers["location"]
+    assert "ok=" in _post(guest, DOOR, "command", text="하나", task="요약").headers["location"]
+    from urllib.parse import unquote
+    second = unquote(_post(guest, DOOR, "command", text="둘", task="요약").headers["location"])
+    assert "err=" in second and "다 썼어요" in second
+    assert "한도를 다 썼어요" in guest.get(f"{DOOR}/records").text
+    assert "err=" in _post(boss, BOSS, "member_limit", key_id=999, limit="5").headers["location"]   # 내 고객이 아니면 거절
+
+
+def test_운영자는_자기_고객만_본다(site):
+    boss, enter, _ = site
+    operator, op_id = enter("학원", role="admin")
+    student, st_id = enter("수강생", issued_by=op_id)
+    direct, _ = enter("직접 고객")
+    assert operator.get(f"{DOOR}/connect").status_code == 200                          # 운영자는 자기 AI 를 연결한다
+    assert "수강생" in operator.get(f"{DOOR}/members").text
+    assert "직접 고객" not in operator.get(f"{DOOR}/members").text
+    owner_members = boss.get(f"{BOSS}/members").text
+    assert "직접 고객" in owner_members and "수강생" not in owner_members
+    assert "err=" in _post(operator, DOOR, "tick").headers["location"]                 # 사장님 전용
+    # 운영자가 연결한 AI 는 운영자 장부에만 들어간다
+    _post(operator, DOOR, "provider_add", brand="chatgpt", how="pc", _back="connect")
+    assert "ChatGPT" in operator.get(f"{DOOR}/connect").text
+    assert all(p["example"] for p in Store().providers())
+    assert "ChatGPT" in student.get(f"{DOOR}/command").text or student.get(f"{DOOR}/command").status_code == 200
+    # Claude 연결 주소·Aside 문구는 사장님에게만
+    assert "Aside 루틴 문구" not in operator.get(f"{DOOR}/connect").text
+    assert "Aside 루틴 문구" in boss.get(f"{BOSS}/connect").text
+
+
+def test_키로_연결하면_다시는_화면에_나오지_않는다(site):
+    boss, _, tmp = site
+    where = _post(boss, BOSS, "provider_add", brand="gemini", how="api", key=REAL_LOOKING,
+                  **{"task_요약": "1"}, _back="connect").headers["location"]
+    assert "ok=" in where and REAL_LOOKING not in where
+    assert REAL_LOOKING not in boss.get(f"{BOSS}/connect").text
+    assert REAL_LOOKING.encode() not in (tmp / "hub.db").read_bytes()
+    row = next(p for p in Store().providers() if not p["example"])
+    assert row["has_key"] and row["status"] == "ok" and row["model"] and row["task_list"] == ["요약"]
+    # 키 없이 «키로 연결» 은 거절하고 반쪽 카드를 남기지 않는다
+    assert "err=" in _post(boss, BOSS, "provider_add", brand="claude", how="api", key="").headers["location"]
+    assert "err=" in _post(boss, BOSS, "provider_add", brand="aside", how="api", key=REAL_LOOKING).headers["location"]
+    assert len([p for p in Store().providers() if not p["example"]]) == 1
+
+
+def test_승인은_이름이_있어야_하고_한_번_적으면_기억한다(site):
+    boss, _, _ = site
+    store = Store()
+    store.clear_examples()
+    ids = [store.add_approval(f"글 {n}", "본문", provider="Claude") for n in range(3)]
+    assert "err=" in _post(boss, BOSS, "decide", one=f"approve:{ids[0]}").headers["location"]     # 이름 없이는 안 된다
+    assert Store().publish_queue() == []
+    assert "ok=" in _post(boss, BOSS, "decide", by="홍길동", one=f"approve:{ids[0]}").headers["location"]
+    many = {f"pick_{ids[1]}": "1", f"pick_{ids[2]}": "1"}
+    assert "ok=" in _post(boss, BOSS, "decide", many="approve", **many).headers["location"]         # 이름을 기억한다
+    queue = Store().publish_queue()
+    assert len(queue) == 3 and {a["approved_by"] for a in queue} == {"홍길동"}
+    page = boss.get(f"{BOSS}/review").text
+    assert "제목 복사" in page and "본문 복사" in page and "올렸어요" in page and "오늘 남은 편수" in page
+
+
+def test_고쳐서_다시는_메모가_있어야_한다(site):
+    boss, _, _ = site
+    store = Store()
+    store.clear_examples()
+    _owner_ai(store)
+    aid = store.add_approval("글", "본문", provider="Gemini")
+    assert "err=" in _post(boss, BOSS, "decide", by="홍길동", one=f"redo:{aid}").headers["location"]
+    assert "ok=" in _post(boss, BOSS, "decide", by="홍길동", one=f"redo:{aid}",
+                          **{f"note_{aid}": "더 짧게"}).headers["location"]
+    assert len(Store().approvals("draft")) == 1 and Store().publish_queue() == []     # 새것도 다시 승인을 기다린다
+
+
+def test_화면에서_만든_루틴은_글이_들면_사람_확인이_잠긴다(site):
+    boss, _, _ = site
+    Store().clear_examples()
+    _post(boss, BOSS, "routine_new", name="아침 글", when="mon", step0="웹사이트 조사", prompt0="주제",
+          step1="글쓰기", prompt1="초안", _back="routines")
+    routine = Store().routines()[0]
+    assert routine["needs_approval"] and (routine["cadence"], routine["at"]) == ("weekly", "월 09:00")
+    page = boss.get(f"{BOSS}/routines").text
+    assert "사람 확인" in page and "다음 실행" in page
+    rid = routine["id"]
+    _post(boss, BOSS, "routine_toggle", id=rid)
+    assert not Store().routine(rid)["enabled"]
+    _post(boss, BOSS, "routine_delete", id=rid)
+    assert Store().routines() == []
+
+
+def test_설정에는_돈이_없고_네_가지만_있다(site):
+    boss, _, _ = site
+    page = boss.get(f"{BOSS}/settings").text
+    for word in ("사용량 프리셋", "«AI 생성» 표시", "하루 발행 편수", "예시 지우기"):
+        assert word in page
+    for word in ("월 예산", "단가", "원)"):
+        assert word not in page
+    _post(boss, BOSS, "usage_preset", preset="아껴 쓰기")
+    _post(boss, BOSS, "publish_per_day", value="5")
+    assert "err=" in _post(boss, BOSS, "publish_per_day", value="99").headers["location"]
+    s = Store().settings()
+    assert s["usage_preset"] == "아껴 쓰기" and s["publish_per_day"] == "5" and s["ai_label"] == "1"
+
+
+def test_미리보기는_고객_화면을_보여_주고_관리_동작을_막는다(site):
+    boss, _, _ = site
+    boss.post(f"{BOSS}/preview")
+    page = boss.get(f"{BOSS}/home").text
+    assert "고객에게 보이는 화면입니다" in page and page.count('<span class="ic">') == 6
+    assert boss.get(f"{BOSS}/connect").headers["location"] == f"{BOSS}/home"
+    assert "err=" in _post(boss, BOSS, "usage_preset", preset="넉넉").headers["location"]
+    boss.post(f"{BOSS}/preview")
+    assert boss.get(f"{BOSS}/connect").status_code == 200
+
+
+def test_AI_가_쓴_글은_그대로_박히지_않는다(site):
+    boss, _, _ = site
+    store = Store()
+    store.add_approval("<script>alert(1)</script>", "<img src=x onerror=alert(2)>\n| 가 | 나 |\n|---|---|\n| 1 | 2 |")
+    page = boss.get(f"{BOSS}/review").text
+    assert "<script>alert(1)" not in page and "<img src=x" not in page
+    assert "<td>1</td>" in page                                                       # 표는 진짜 표로
+
+
+def test_옛_화면은_장부를_보여_주지_않고_새_화면으로_보낸다(site):
+    boss, enter, _ = site
+    program = Registry().require("routine-hub")
+    Store().add_routine("사장님만 아는 루틴", at="08:00", steps=[{"task": "요약"}], needs_approval=False)
+    guest, _ = enter("손님")
+    for client, url in ((boss, "/apps/routine-hub/admin/t/start"), (boss, "/apps/routine-hub/client/t/start"),
+                        (guest, "/c/routine-hub/t/start")):
+        text = client.get(url).text
+        assert "사장님만 아는 루틴" not in text and "/routine/home" in text
+    assert load_handler(program)(program, {}, "clear_examples", {}).startswith("error=")
+    assert Store().example_count() > 0                                                 # 옛 버튼으로는 아무것도 안 바뀐다
+
+
+def test_새_화면에_판매_금지_문구가_없다(site):
+    from shared.banned_phrases import check as find_banned
+    boss, _, _ = site
+    for page in OWNER_PAGES:
+        assert find_banned(boss.get(f"{BOSS}/{page}").text) == [], page
