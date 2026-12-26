@@ -115,7 +115,15 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   **대기 유지(같은 날 추가)**: 문 지기는 5분마다 시작 + 최대 4분 30초 `api/wait`(25초씩) 로 붙어 있음. `mount.aside_wait` 는 실(thread)을
   잡지 않는 비동기 대기(0.5초마다 확인, 동시 40까지), `claim=1` 이면 그 자리에서 임대. 일꾼별 마지막 확인은 `workers` 표
   (`store.saw_worker`), 가져간 데 걸린 시간은 `pc_jobs.made_at/took_at`. 붙어 있는 동안 Cloud Run 이 잠들지 않는다(비용 주의).
-  시험 204개(가짜 Aside 일꾼 `Worker`).
+  **PC 다리로 확정(2026-12-26, v3.2)**: PC 의 AI 없는 «다리»(`routine-hub-bridge.ps1` — **Aside 쪽에서 만든다, 이 저장소에는 없다**)가
+  `api/wait?claim=1` 로 붙어 있다가 `aside exec` / `aside session resume` 으로 시킨다. 서버는 manifest 의 `bridge`(프로토콜·권장 판)와
+  `bridge_prompt_template`(지시 틀, 판 올림)만 준다. 명령은 대화(`pc_jobs.thread_id`) 단위, 앞 차례의 `aside_session` 을 job 의
+  `aside_session_id` 로 넘긴다. 다리 연결 = `workers.seen` 45초 안(`store.bridges`). 경고는 «일이 있는데 다리가 없을 때» 뿐(`runner.pc_state`).
+  wait 가 도는 동안 분마다 `runner.tick` 이 돌아 예약 루틴이 바로 나간다. 사용량은 `POST api/usage`(`aside.usage_view` — summary 우선,
+  없으면 원문 키 이름으로 추측). 다리 설정 `bridge_max/timeout/quiet`. **선택 기능(기본 꺼짐, `aside_wake`)**: Aside 쪽 깨우기 일정
+  (`api/sync`·`routines/<id>/link`·`jobs?claim=1&routine=`·`runner.wake/next_wake`), 호출 알림 웹훅(`call_hook`, 자리만).
+  **확인 못 한 것**: 실제 `aside usage --json` 의 모양, 실제 다리 스크립트와의 맞물림, Cloud Run 에서 긴 대기.
+  시험 213개(가짜 다리 `Worker`).
   다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
   깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.

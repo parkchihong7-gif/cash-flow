@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import json
+import secrets
 import time
 from pathlib import Path
 
@@ -137,7 +139,7 @@ def _marked(store: Store, text: str) -> str:
 
 def run_command(store: Store, text: str, task: str, chosen: str = "", *, source: str = "화면",
                 transport=None, outputs: Path | None = None, fetcher=None, search: bool = False,
-                title: str = "", pages: str = "", priority: str = "now") -> dict:
+                title: str = "", pages: str = "", priority: str = "now", thread: str = "") -> dict:
     """명령 한 줄. 돌리고 결과를 돌려준다: {status, provider, message, run_id}.
 
     글에 주소가 있으면 **먼저 읽어서** 함께 넘긴다(5개까지). `pages` 를 주면 이미 읽은 것으로 본다.
@@ -158,7 +160,8 @@ def run_command(store: Store, text: str, task: str, chosen: str = "", *, source:
                                    seconds=time.monotonic() - started)
             return {"status": "failed", "provider": "", "run_id": run_id, "message": str(exc)}
     got = _attempt(store, text + pages, task, chosen, transport=transport, outputs=outputs, search=search,
-                   link={"kind": "command", "priority": priority, "origin": text})
+                   link={"kind": "command", "priority": priority, "origin": text,
+                         "thread_id": thread or secrets.token_hex(6)})
     text = title
     seconds = time.monotonic() - started
     name, note = got["provider"], got["note"]
@@ -166,8 +169,10 @@ def run_command(store: Store, text: str, task: str, chosen: str = "", *, source:
         run_id = store.add_run(text, source=source, provider=name, status="pc", note=note)
         if got.get("job"):
             store.touch_job(got["job"], run_id=run_id)        # 결과가 오면 이 기록 줄이 «성공» 으로 바뀐다
+            if not store.server_ai():
+                call_aside(store)
         return {"status": "pc", "provider": name, "run_id": run_id, "job": got.get("job"),
-                "message": (f"{name} 에게 맡겼어요. 내 PC 의 Aside 가 가져가면 답이 «명령» 화면과 기록에 나옵니다"
+                "message": (f"보냈어요. PC 의 다리가 받아 {name} 에게 시키면 답이 아래 대화에 나옵니다"
                             if not store.server_ai() else f"{name} 은 PC 에서 실행하는 계정이라 «PC 할 일» 로 남겼습니다")}
     if got["status"] == "failed":
         run_id = store.add_run(text, source=source, provider=name, status="failed", seconds=seconds, note=note)
@@ -707,8 +712,77 @@ def connect_pc(store: Store, brand_key: str) -> dict:
     return {"name": store.provider(pid)["name"]}
 
 
+EARLY_MINUTES = 3         # Aside 가 예정 시각보다 조금 일찍 깨어도 그 때의 일을 준다
+LATE_MINUTES = 10         # 예정 시각을 이만큼 넘기도록 안 가져가면 빨갛게 알린다
+
+
+def wake(store: Store, routine_id: int, at=None) -> dict | None:
+    """Aside 가 이 루틴 때문에 깨어 왔다. 도래한 때가 있으면 **지금** 일을 만든다 — 서버 틱을 기다리지 않는다.
+
+    * 같은 때는 한 번만(자물쇠). 틱이 먼저 만들었으면 여기서는 만들지 않는다 — 그 일이 대기열에 있다.
+    * PC 가 꺼져 있었으면 가장 최근 것 하나, 6시간 안의 것만. 그보다 앞의 것은 «놓침» 으로 적는다.
+    """
+    from . import schedule
+    try:
+        routine = store.routine(routine_id)
+    except StoreError:
+        return None
+    store.woke(routine_id)
+    if not routine["enabled"] or routine["example"]:
+        return None
+    moment = at or schedule.now()
+    since = moment - schedule.GRACE
+    try:
+        since = max(since, schedule.datetime.strptime(routine["created"] or "", "%Y-%m-%d %H:%M") - schedule.timedelta(minutes=1))
+    except ValueError:
+        pass
+    try:
+        slots = schedule.due(routine["cadence"], routine["at"], since, moment + schedule.timedelta(minutes=EARLY_MINUTES))
+    except schedule.ScheduleError:
+        return None
+    if not slots:
+        return None
+    for old in slots[:-1]:
+        if store.claim_slot(routine_id, f"{old:%Y-%m-%d %H:%M}"):
+            store.add_run(routine["name"], routine_id=routine_id, source="예약", status="missed",
+                          started=f"{old:%Y-%m-%d %H:%M}", note="PC 가 꺼져 있어 건너뜀 — 가장 최근 것 하나만 돌립니다")
+    if not store.claim_slot(routine_id, f"{slots[-1]:%Y-%m-%d %H:%M}"):
+        return None
+    return run_routine(store, routine_id)
+
+
+def next_wake(store: Store, after=None) -> tuple:
+    """Aside 가 다음에 깨어날 가장 가까운 때: (언제, 무엇 때문에). 연결된 루틴의 시각과 동기화 시각 중 가장 이른 것."""
+    from . import schedule
+    after = after or schedule.now()
+    best = None
+    for r in store.routines():
+        if r["enabled"] and not r["example"] and r["aside_id"]:
+            when = schedule.next_time(r["cadence"], r["at"], after)
+            if when and (best is None or when < best[0]):
+                best = (when, f"루틴 «{r['name'][:20]}»")
+    when = schedule.next_time("daily", store.settings()["aside_sync"] or "09:00, 18:00", after)
+    if when and (best is None or when <= best[0]):
+        best = (when, "동기화")
+    return best or (None, "")
+
+
+def call_aside(store: Store) -> bool:
+    """(선택) 일이 쌓였다고 알림 주소로 짧게 알린다. 주소가 비어 있으면 아무것도 보내지 않는다. 열쇠·주소는 싣지 않는다."""
+    url = (store.settings()["call_hook"] or "").strip()
+    if not url:
+        return False
+    from . import notify
+    body = json.dumps({"text": f"루틴허브에 쌓인 명령 처리해 줘 (기다리는 일 {len(store.free_jobs())}건)"}, ensure_ascii=False)
+    try:
+        status, _ = notify._http("POST", url, {"Content-Type": "application/json"}, body.encode("utf-8"))
+    except Exception:                                        # noqa: BLE001 — 알림이 안 가도 명령은 대기열에 있다
+        return False
+    return 200 <= status < 300
+
+
 def pc_gap(store: Store) -> tuple[float | None, int]:
-    """(내 PC 가 마지막으로 다녀간 지 몇 분, 다녀가는 간격 분). 한 번도 안 왔으면 None."""
+    """(내 PC 가 마지막으로 다녀간 지 몇 분, 다녀가는 간격 분). 한 번도 안 왔으면 None. 빠른 모드에서만 쓴다."""
     from . import schedule
     tags = store.settings()
     told = [w["every"] for w in store.workers() if w["every"] and w["ago"] < 24 * 60]
@@ -724,17 +798,45 @@ def pc_gap(store: Store) -> tuple[float | None, int]:
 
 
 def pc_state(store: Store) -> tuple[str, str]:
-    """내 PC(Aside)가 마지막으로 일을 가져간 때로 연결을 가린다. (색, 글)
+    """내 PC 의 «다리» 형편. (색, 글)
 
-    다녀가는 간격의 3배가 지나도 안 오면 «늦음» 이다 — 간격은 Aside 가 알려 온 값, 없으면 설정의 권장값.
+    다리는 AI 없이 서버에 붙어 기다리다가 일이 오면 Aside 를 깨운다. 붙어 있으면 초록, 끊기면 회색 —
+    **일이 쌓였는데 다리가 없을 때만** 알린다. «몇 분째 안 옴» 같은 경고는 만들지 않는다.
     """
-    gap, every = pc_gap(store)
-    if gap is None:
-        return "warn", "대기 중 — 내 PC 가 아직 일을 가져간 적이 없어요"
-    if gap > 24 * 60:
-        return "bad", f"최근 없음 — 내 PC 가 마지막으로 일을 가져간 때 {store.settings()['pc_seen'][5:]}"
-    if gap > every * 3 + 1:
-        late = f"{gap:.0f}분째" if gap < 90 else f"{gap / 60:.0f}시간째"
-        return "bad", f"Aside 가 {late} 안 옵니다 — PC 와 Aside 를 확인하세요"
-    ago = "방금" if gap < 2 else f"{gap:.0f}분 전에"
-    return "ok", f"연결됨 — 내 PC 가 {ago} 일을 가져갔어요"
+    on = store.bridges()
+    if on:
+        return "ok", "다리 연결됨 · " + ", ".join(w["name"] for w in on[:3])
+    if store.settings()["aside_wake"] == "1":
+        return _wake_state(store)
+    if store.free_jobs():
+        return "bad", "PC 의 다리가 꺼져 있어요 — 켜면 바로 처리됩니다"
+    return "", "다리 꺼짐 · 기다리는 일 없음"
+
+
+def _wake_state(store: Store) -> tuple[str, str]:
+    """(선택 기능) 다리 없이 Aside 쪽 깨우기 일정으로 돌릴 때의 형편."""
+    from . import schedule
+    tags = store.settings()
+    free = store.free_jobs()
+    seen = f"마지막으로 다녀간 때 {tags['pc_seen'][5:]}" if tags["pc_seen"] else "아직 다녀간 적 없음"
+    if not free:
+        return "ok", f"기다리는 일 없음 · {seen}"
+    now = schedule.now()
+    if not tags["pc_seen"]:
+        return "warn", "Aside 에게 전달 대기 — Aside 가 아직 다녀간 적이 없어요. 연결 화면의 문구를 Aside 에 붙여 주세요"
+    made = []
+    for j in free:
+        for text, shape in ((j.get("made_at") or "", "%Y-%m-%d %H:%M:%S"), (j["created"] or "", "%Y-%m-%d %H:%M")):
+            try:
+                made.append(schedule.datetime.strptime(text, shape))
+                break
+            except ValueError:
+                continue
+    due, what = next_wake(store, min(made)) if made else (None, "")
+    if due and now > due + schedule.timedelta(minutes=LATE_MINUTES):
+        over = (now - due).total_seconds() / 60
+        late = f"{over:.0f}분" if over < 90 else f"{over / 60:.0f}시간"
+        return "bad", (f"기다리는 일이 있는데 예정 시각({schedule.label(due, now)} {what})을 {late} 넘겼어요 — "
+                       "PC 와 Aside 를 확인하세요")
+    coming, why = next_wake(store)
+    return "warn", f"Aside 에게 전달 대기 — 다음 Aside 깨움: {schedule.label(coming, now)}({why})"

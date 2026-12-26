@@ -116,6 +116,7 @@ def handle(store: Store, method: str, what: str, data: dict | None = None, *, ba
     try:
         if method == "GET" and what in ("queue", "queue.json"):
             store.set_setting("pc_seen", schedule.now().strftime("%Y-%m-%d %H:%M"))    # 내 PC 가 다녀간 때
+            store.saw_worker("Aside(쪽지)")
         if method == "GET" and what == "queue":
             return 200, "text/html; charset=utf-8", _page(store, base)
         if method == "GET" and what == "queue.json":

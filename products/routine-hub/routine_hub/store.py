@@ -126,6 +126,12 @@ MIGRATIONS = [
     ("pc_jobs", "outputs", "TEXT DEFAULT ''"),
     ("pc_jobs", "made", "TEXT DEFAULT ''"),
     ("pc_jobs", "tries", "INTEGER DEFAULT 0"),
+    ("pc_jobs", "thread_id", "TEXT DEFAULT ''"),     # 한 대화 = 한 Aside 세션
+    ("pc_jobs", "aside_session", "TEXT DEFAULT ''"), # 이 일을 처리한 Aside 세션 — 같은 대화의 다음 말이 이어받는다
+    ("pc_jobs", "notes", "TEXT DEFAULT '[]'"),       # 다리가 올린 진행 메모
+    ("routines", "aside_id", "TEXT DEFAULT ''"),     # 이 루틴을 깨우는 Aside 쪽 루틴의 번호(이름)
+    ("routines", "aside_sig", "TEXT DEFAULT ''"),    # 연결했을 때의 깨우기 일정 지문 — 달라지면 «고칠 것»
+    ("routines", "last_woken", "TEXT DEFAULT ''"),   # Aside 가 이 루틴 때문에 마지막으로 깨어 온 때
     ("pc_jobs", "made_at", "TEXT DEFAULT ''"),       # 초까지 — 만든 때와 가져간 때(몇 초 만에 가져갔나)
     ("pc_jobs", "took_at", "TEXT DEFAULT ''"),
     # 루틴을 누가 만들었나(사장님/Aside), 어떤 Aside 규칙을 따르나, 휴지통에 든 때
@@ -153,7 +159,16 @@ DEFAULT_SETTINGS = {"ai_label": "1", "notify": "", "last_tick": "",
                     "duty_auto": "1", "pc_seen": "",
                     # Aside 문 지기 — 권하는 간격(분), Aside 가 알려 온 간격·이름·판, 열쇠를 새로 만든 횟수
                     "aside_interval": "5", "aside_told": "", "aside_worker": "", "aside_version": "",
-                    "door_gen": "0"}
+                    "door_gen": "0",
+                    "aside_fast": "0",               # 빠른 모드(붙어서 기다리기) — 서버가 잠들지 않아 비용이 큼. 기본 꺼짐
+                    "aside_sync": "09:00, 18:00",    # Aside 의 «동기화» 루틴이 도는 시각(권장값)
+                    "aside_synced": "",              # 마지막 동기화
+                    "call_hook": "",
+                    "aside_wake": "0",               # (선택) Aside 쪽 깨우기 일정 — 다리를 못 쓸 때만. 기본 꺼짐
+                    "bridge_max": "1",               # 다리가 동시에 맡는 일 수
+                    "bridge_timeout": "10",          # 일 하나의 제한 시간(분)
+                    "bridge_quiet": "",              # 조용한 시간 «02-07» — 이때는 예약 루틴만 준다
+                    "aside_usage": "", "aside_usage_at": "", "aside_usage_by": ""}                 # Aside 호출 알림 주소(웹훅). 비어 있으면 아무것도 보내지 않는다
 PC_STATUS = {"todo": "기다림", "done": "끝남", "failed": "못 함"}
 
 
@@ -657,8 +672,19 @@ class Store:
         """휴지통. 7일이 지난 것은 이때 아주 지운다."""
         limit = (schedule.now() - schedule.timedelta(days=TRASH_DAYS)).strftime("%Y-%m-%d %H:%M")
         with self._db() as db:
-            db.execute("DELETE FROM routines WHERE deleted<>'' AND deleted<?", (limit,))
-        return self.routines(trashed=True)
+            # Aside 쪽 일정이 아직 남아 있는 것은 정리될 때까지 둔다(안 그러면 Aside 에 주인 없는 일정이 남는다)
+            db.execute("DELETE FROM routines WHERE deleted<>'' AND deleted<? AND aside_id=''", (limit,))
+        return [r for r in self.routines(trashed=True) if r["deleted"] >= limit]
+
+    def link_routine(self, routine_id: int, aside_id: str, sig: str) -> None:
+        """Aside 쪽 깨우기 일정과 이었다(aside_id 가 비면 끊었다). 휴지통의 루틴도 된다."""
+        with self._db() as db:
+            db.execute("UPDATE routines SET aside_id=?, aside_sig=? WHERE id=?",
+                       (str(aside_id).strip()[:120], sig if str(aside_id).strip() else "", routine_id))
+
+    def woke(self, routine_id: int) -> None:
+        with self._db() as db:
+            db.execute("UPDATE routines SET last_woken=? WHERE id=?", (_now(), routine_id))
 
     # ───────────────────────────────────────────── Aside 가 바꾼 것(되돌리기) · 바라는 기능
     def log_change(self, kind: str, what: str, routine_id: int | None = None, before: dict | None = None) -> int:
@@ -717,11 +743,14 @@ class Store:
 
     def delete_routine(self, routine_id: int) -> str:
         """루틴만 지운다. 지난 실행 기록과 승인함은 남긴다."""
-        name = self.routine(routine_id)["name"]
+        row = self.routine(routine_id)
         with self._db() as db:
-            db.execute("DELETE FROM routines WHERE id=?", (routine_id,))
+            if row["aside_id"]:                       # Aside 쪽 일정이 남아 있다 — 다음 동기화가 정리할 때까지 숨겨 둔다
+                db.execute("UPDATE routines SET deleted='2000-01-01 00:00' WHERE id=?", (routine_id,))
+            else:
+                db.execute("DELETE FROM routines WHERE id=?", (routine_id,))
             db.execute("DELETE FROM slots WHERE routine_id=?", (routine_id,))
-        return name
+        return row["name"]
 
     def claim_slot(self, routine_id: int, slot: str) -> bool:
         """이 때(slot)를 내가 맡는다. 이미 누가 맡았으면 False — 두 번 도는 것을 막는 자물쇠."""
@@ -894,15 +923,15 @@ class Store:
     def add_pc_job(self, title: str, body: str, *, task: str = "", provider: str = "",
                    routine_id: int | None = None, run_id: int | None = None, step: int = 0,
                    so_far: list | None = None, kind: str = "", priority: str = "normal", origin: str = "",
-                   parent_id: int | None = None) -> int:
+                   parent_id: int | None = None, thread_id: str = "") -> int:
         kind = kind or ("routine_run" if run_id and routine_id else "task")
         with self._db() as db:
             return db.execute(
                 "INSERT INTO pc_jobs(title,body,task,provider,routine_id,created,run_id,step,so_far,kind,priority,"
-                "origin,parent_id,made_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "origin,parent_id,made_at,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 ((title or "PC 할 일").strip()[:200], body, task, provider, routine_id, _now(), run_id, step,
                  json.dumps(so_far or [], ensure_ascii=False), kind, "now" if priority == "now" else "normal",
-                 origin[:20000], parent_id, _stamp())).lastrowid
+                 origin[:20000], parent_id, _stamp(), str(thread_id)[:40])).lastrowid
 
     def waiting_on_pc(self, routine_id: int) -> bool:
         """이 루틴이 PC 에 맡긴 일이 아직 안 돌아왔는가(되묻는 중인 것도 포함)."""
@@ -920,15 +949,18 @@ class Store:
         return self._rows("SELECT * FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) "
                           "ORDER BY (priority='now') DESC, id", _stamp())
 
-    def claim_jobs(self, limit: int = 3, worker: str = "") -> list[dict]:
+    def claim_jobs(self, limit: int = 3, worker: str = "", routine_id: int | None = None,
+                   only_routines: bool = False) -> list[dict]:
         """일을 맡는다(15분 임대). 한 번에 한 일꾼만 — 같은 일이 두 번 나가지 않는다."""
         import secrets as _secrets
         until = _stamp(LEASE_MINUTES)
         got = []
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            rows = db.execute("SELECT id FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) "
-                              "ORDER BY (priority='now') DESC, id LIMIT ?", (_stamp(), max(1, min(int(limit), 10)))).fetchall()
+            only = ("AND routine_id=? " if routine_id else "") + ("AND kind='routine_run' " if only_routines else "")
+            args = (_stamp(), routine_id) if routine_id else (_stamp(),)
+            rows = db.execute("SELECT id FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) " + only
+                              + "ORDER BY (priority='now') DESC, id LIMIT ?", (*args, max(1, min(int(limit), 10)))).fetchall()
             for row in rows:
                 lease = _secrets.token_hex(8)
                 db.execute("UPDATE pc_jobs SET lease_id=?, lease_until=?, worker=?, "
@@ -939,7 +971,7 @@ class Store:
 
     def touch_job(self, job_id: int, **changes) -> None:
         allowed = {"progress", "lease_until", "lease_id", "question", "options", "status", "summary", "outputs",
-                   "made", "tries", "run_id", "priority"}
+                   "made", "tries", "run_id", "priority", "aside_session", "notes"}
         clean = {k: v for k, v in changes.items() if k in allowed}
         if clean:
             with self._db() as db:
@@ -967,6 +999,27 @@ class Store:
                 row["ago"] = 1e9
         return rows
 
+    def bridges(self) -> list[dict]:
+        """지금 붙어 있는 다리들 — 45초 안에 다녀간 일꾼(긴 대기는 25초마다 다시 붙는다)."""
+        return [w for w in self.workers() if w["ago"] < 0.75]
+
+    def held_by(self, worker: str) -> int:
+        return len(self._rows("SELECT 1 FROM pc_jobs WHERE status='todo' AND worker=? AND lease_until>=?", worker[:60], _stamp()))
+
+    def latest_thread(self) -> str:
+        rows = self._rows("SELECT thread_id FROM pc_jobs WHERE thread_id<>'' ORDER BY id DESC LIMIT 1")
+        return rows[0]["thread_id"] if rows else ""
+
+    def thread_jobs(self, thread_id: str, limit: int = 30) -> list[dict]:
+        rows = self._rows("SELECT * FROM pc_jobs WHERE thread_id=? ORDER BY id DESC LIMIT ?", thread_id, limit) if thread_id else []
+        return rows[::-1]
+
+    def thread_session(self, thread_id: str, before: int) -> str:
+        """이 대화의 앞 차례가 쓴 Aside 세션. 없으면 빈 글(새 세션)."""
+        rows = self._rows("SELECT aside_session FROM pc_jobs WHERE thread_id=? AND id<? AND aside_session<>'' "
+                          "ORDER BY id DESC LIMIT 1", thread_id, before) if thread_id else []
+        return rows[0]["aside_session"] if rows else ""
+
     def asking(self) -> list[dict]:
         return self._rows("SELECT * FROM pc_jobs WHERE status='asking' ORDER BY id")
 
@@ -982,7 +1035,7 @@ class Store:
         new = self.add_pc_job(job["title"], body, task=job["task"], provider=job["provider"],
                               routine_id=job["routine_id"], run_id=job["run_id"], step=job["step"],
                               so_far=json.loads(job["so_far"] or "[]"), kind=job["kind"], priority="now",
-                              origin=job["origin"], parent_id=job_id)
+                              origin=job["origin"], parent_id=job_id, thread_id=job["thread_id"])
         with self._db() as db:
             db.execute("UPDATE pc_jobs SET status='answered', result=?, finished=? WHERE id=?",
                        (answer[:4000], _now(), job_id))

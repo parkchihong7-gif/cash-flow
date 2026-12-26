@@ -162,15 +162,20 @@ def mount(app) -> None:
             return reply(413)
         return await run_in_threadpool(mcp_answer, raw)
 
-    def api_do(store: Store, method: str, rest: str, raw: bytes, kind: str, query: dict) -> Response:
+    def api_do(store: Store, method: str, rest: str, raw: bytes, kind: str, query: dict, base: str = "") -> Response:
         try:
             data = hook.read_body(raw, kind) if raw else {}
         except StoreError as exc:
             return reply(400, json.dumps({"error": str(exc), "hint": "본문은 JSON {…} 으로 보내세요"}, ensure_ascii=False))
-        status, body = aside.handle(store, method, rest, data, query)
-        if method != "GET" or rest.startswith(("jobs", "wait")):
+        status, body = aside.handle(store, method, rest, data, query, base)
+        if method != "GET" or rest.startswith(("jobs", "wait", "sync")):
             _saved(store)
         return reply(status, json.dumps(body, ensure_ascii=False))
+
+    def _root(request: Request) -> str:
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip()
+        return f"{proto}://{host}" if host else ""
 
     waiting = {"n": 0}
 
@@ -178,6 +183,7 @@ def mount(app) -> None:
         """붙어서 기다리기. 기다리는 동안 일하는 실(thread)을 잡지 않는다 — 여러 곳이 붙어 있어도 화면이 느려지지 않는다."""
         def out(status: int, body: dict) -> Response:
             return reply(status, json.dumps(body, ensure_ascii=False))
+        await run_in_threadpool(store.saw_worker, str(query.get("worker") or ""))   # 붙은 순간부터 «다리 연결됨»
         try:
             limit = aside.wait_limit(query)
         except aside.Oops as oops:
@@ -203,7 +209,7 @@ def mount(app) -> None:
             return reply(404)                                  # 열쇠가 틀리면 문이 없는 것처럼
         if too_fast(key):
             return reply(429, json.dumps({"error": "요청이 너무 잦습니다(1분에 60번까지)",
-                                          "hint": "일이 없을 때는 api/wait?timeout=25 로 기다리세요"}, ensure_ascii=False))
+                                          "hint": "일이 없을 때는 api/wait?timeout=25&claim=1 로 붙어서 기다리세요. 1분 뒤 다시 하세요"}, ensure_ascii=False))
         if request.method == "GET" and rest.strip("/") == "wait":
             return await aside_wait(store, dict(request.query_params))
         raw = await body_of(request)
@@ -211,7 +217,7 @@ def mount(app) -> None:
             return reply(413)
         return await run_in_threadpool(api_do, store, request.method, rest, raw,
                                        request.headers.get("content-type", "application/json") or "application/json",
-                                       dict(request.query_params))
+                                       dict(request.query_params), f"{_root(request)}/hook/{key}/api")
 
     @app.get("/hook/{key}/{what}", include_in_schema=False)
     def hook_get(key: str, what: str):

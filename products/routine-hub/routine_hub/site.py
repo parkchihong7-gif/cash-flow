@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import threading
 from urllib.parse import quote
@@ -20,7 +21,7 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from . import assets, keep, notify, runner, space, views, web
+from . import aside, assets, keep, notify, runner, space, views, web
 from .catalog import BRANDS, WHEN, task_chip
 from .space import CLIENT, OPERATOR, OWNER, Who
 from .store import MEMBER_PRESETS, USAGE_PRESETS, Store, StoreError
@@ -37,7 +38,7 @@ NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Ro
 CLIENT_ACTIONS = {"command", "fav_delete", "page_forget", "routine_new", "routine_toggle", "routine_run",
                   "routine_delete", "decide", "published", "onboard_done",
                   "aside_answer", "aside_undo", "routine_restore", "door_new"}
-OWNER_ACTIONS = {"telegram", "tick"}
+OWNER_ACTIONS = {"telegram", "tick", "call_hook"}
 
 
 class Denied(Exception):
@@ -157,7 +158,10 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
             for url in web.find_urls(text):
                 ask = ask.replace(url, " ")
             return _result(runner.web_command(store, mode, text, " ".join(ask.split()), chosen))
-        return _result(runner.run_command(store, text, task, chosen))
+        thread = str(form.get("thread") or "")
+        if thread and not store.thread_jobs(thread, 1):
+            thread = ""                                       # 모르는 대화 번호는 새 대화로
+        return _result(runner.run_command(store, text, task, chosen, thread=thread))
     if action == "fav_delete":
         store.delete_favorite(_id(form))
         return "saved=지웠습니다"
@@ -243,7 +247,27 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
         from . import mount
         mount.new_door(store)
         return ("saved=열쇠를 새로 만들었습니다. 지금까지의 주소는 더 열리지 않습니다 — "
-                "새 문구를 복사해 Aside 의 문 지기 루틴에 다시 붙여 넣어 주세요")
+                "연결 화면에서 새 주소를 복사해 다리 설정에 다시 넣어 주세요")
+    if action == "bridge_set":
+        many, minutes = str(form.get("max") or "1"), str(form.get("timeout") or "10")
+        quiet = str(form.get("quiet") or "").strip().replace(" ", "").replace("~", "-").replace("시", "")
+        if many not in views.BRIDGE_MAX or minutes not in views.BRIDGE_MINUTES:
+            raise StoreError("동시에 몇 건·제한 시간은 보기 중에서 골라 주세요")
+        if quiet and not aside.quiet_hours(quiet):
+            raise StoreError("조용한 시간은 «02-07» 처럼 시작-끝 시(0~23)로 적어 주세요. 비우면 쓰지 않습니다")
+        for key, value in (("bridge_max", many), ("bridge_timeout", minutes), ("bridge_quiet", quiet)):
+            store.set_setting(key, value)
+        return "saved=다리 설정을 저장했습니다. 다리가 다음에 붙을 때부터 따릅니다"
+    if action == "aside_wake":
+        on = store.settings()["aside_wake"] != "1"
+        store.set_setting("aside_wake", "1" if on else "0")
+        return "saved=Aside 깨우기 일정(선택 기능)을 " + ("켰습니다" if on else "껐습니다")
+    if action == "call_hook":
+        url = str(form.get("url") or "").strip()
+        if url and not re.match(r"^https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(/[^\s]*)?$", url):
+            raise StoreError("알림 주소는 https:// 로 시작하는 바깥 주소여야 합니다. 비우면 보내지 않습니다")
+        store.set_setting("call_hook", url)
+        return "saved=" + ("호출 알림 주소를 저장했습니다" if url else "호출 알림을 껐습니다(주소 비움)")
     if action == "aside_interval":
         minutes = str(form.get("minutes") or "")
         if minutes not in views.ASIDE_EVERY:
@@ -387,7 +411,7 @@ def register(app) -> None:
 
     def asked(request: Request) -> dict:
         """주소 뒤에 붙은 고르기 값(어느 일을 미리 고를지). 정해 둔 이름만 받는다."""
-        return {k: request.query_params.get(k, "")[:40] for k in ("try", "task")}
+        return {k: request.query_params.get(k, "")[:40] for k in ("try", "task", "new")}
 
     def root_of(request: Request) -> str:
         host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""

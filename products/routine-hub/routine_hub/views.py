@@ -12,14 +12,14 @@ import re
 import json
 from dataclasses import dataclass, field
 
-from . import keep, runner, schedule, vault
+from . import aside, keep, runner, schedule, vault
 from .catalog import BRANDS, SAY_TO_CLAUDE, TASK_ICON, TEMPLATES, WHEN, brand_of, task_chip
 from .space import CLIENT, OWNER, Who
 from .store import APPROVAL_STATUS, MEMBER_PRESETS, RUN_STATUS, USAGE_PRESETS, Store
 from .tasks import ALWAYS_REVIEW, STEP_NAMES, TASK_NAMES
 
-VERSION = "3.1"
-NEWS = "Aside 가 루틴을 직접 만들고 돌립니다 — 명령은 바로 가져가고, 모르면 되묻습니다."
+VERSION = "3.2"
+NEWS = "PC 의 «다리» 가 붙어 있으면 명령을 채팅하듯 바로 처리합니다 — 일이 없을 때 AI 호출은 0."
 
 
 @dataclass
@@ -151,11 +151,11 @@ def layout(ctx: Ctx, page: str, inner: str) -> str:
         else:
             banners.append('<div class="banner info">🔌 아직 쓸 수 있는 AI 가 없어요. 이용 권한을 주신 분께 알려 주세요.</div>')
     if (page in ("command", "routines", "home") and not who.preview and not Store.server_ai()
-            and ctx.store.has_ready_ai() and runner.pc_state(ctx.store)[0] != "ok"):
-        where = f'<a class="btn sm" href="{ctx.base}/connect">연결 보기</a>' if who.can_manage else \
-            f'<a class="btn sm" href="{ctx.base}/home#mypc">내 PC 연결 보기</a>'
-        banners.append('<div class="banner warn">🖥 <span class="grow"><b>내 PC 가 일을 가져가지 않고 있어요.</b> '
-                       f'PC 와 Aside 가 켜져 있을 때만 일이 처리됩니다.</span>{where}</div>')
+            and ctx.store.has_ready_ai() and runner.pc_state(ctx.store)[0] == "bad"):
+        where = f'<a class="btn sm" href="{ctx.base}/connect">다리 켜는 법</a>' if who.can_manage else \
+            f'<a class="btn sm" href="{ctx.base}/home#mypc">다리 켜는 법</a>'
+        banners.append(f'<div class="banner warn">🖥 <span class="grow"><b>{e(runner.pc_state(ctx.store)[1])}</b> '
+                       f'기다리는 일은 사라지지 않습니다.</span>{where}</div>')
     if ctx.ok:
         go = ""
         if page == "connect" and ctx.q.get("try") in TASK_NAMES:
@@ -251,8 +251,9 @@ def home(ctx: Ctx) -> str:
 
     if not who.preview and not Store.server_ai():
         seen = " · ".join(f"{e(w['name'])} {ago_word(w['ago'])}" for w in store.workers()[:4] if w["ago"] < 24 * 60)
-        if seen:
-            out.insert(0, f'<p class="small muted" id="workers" style="margin:0 2px 10px">🖥 마지막 확인: {seen}</p>')
+        tone, text = runner.pc_state(store)
+        out.insert(0, f'<p class="small" id="workers" style="margin:0 2px 10px"><span class="dot {tone}"></span> {e(text)}'
+                      + (f' <span class="muted">· 마지막 확인: {seen}</span>' if seen else "") + '</p>' + usage_line(ctx))
         out.insert(0, ask_cards(ctx, "home"))
     if not who.can_manage and not who.preview and not Store.server_ai():
         out.append(my_pc_card(ctx))
@@ -289,8 +290,11 @@ def command(ctx: Ctx) -> str:
                         f'<input type="hidden" name="id" value="{f["id"]}"><button class="btn sm" aria-label="지우기">×</button>',
                         'class="inline"'))
     favs = f'<label class="f">자주 쓰는 명령</label><div class="chips">{favs}</div>' if favs else ""
+    thread = "" if Store.server_ai() or ctx.q.get("new") else store.latest_thread()
+    keep_on = (f'<input type="hidden" name="thread" value="{e(thread)}"><p class="small muted" style="margin:0 0 6px">'
+               f'💬 아래 대화에 이어서 씁니다 · <a href="{ctx.base}/command?new=1">새 대화 시작</a></p>') if thread else ""
     inner = (
-        f'{favs}<label class="f" for="cmdtext">무엇을 시킬까요</label>'
+        f'{keep_on}{favs}<label class="f" for="cmdtext">무엇을 시킬까요</label>'
         '<textarea class="big" id="cmdtext" name="text" placeholder="예: 이번 주 할 일을 세 줄로 정리해 줘 · '
         '주소(https://…)를 붙이면 그 페이지를 읽고 답합니다" required></textarea>'
         f'<label class="f">어떤 일인가요</label><div class="chips">{tasks}</div>{ai}'
@@ -300,7 +304,7 @@ def command(ctx: Ctx) -> str:
         '<button class="btn" name="web" value="extract">📋 표로 뽑기</button>'
         '<button class="btn" name="web" value="watch">👀 변화 확인</button></div>'
         '<p class="help">로그인이 필요한 페이지는 읽지 못합니다.</p></div>'
-        f'<div class="row" style="margin-top:14px"><button class="btn primary big grow">{"시키기" if Store.server_ai() else "Aside 에게 바로 시키기"}</button>'
+        f'<div class="row" style="margin-top:14px"><button class="btn primary big grow">{"시키기" if Store.server_ai() else "보내기"}</button>'
         '<button class="btn" name="web" value="search">🔍 검색해서 답하기</button>'
         '<button class="btn" name="fav" value="1">⭐ 저장</button></div>')
     out = [f'<div class="card">{form(ctx, "command", "command", inner)}</div>']
@@ -339,7 +343,7 @@ def routines(ctx: Ctx) -> str:
                (f'<span class="badge" title="{e(r["rules_text"][:300])}">규칙: {e(r["rules_ref"])}</span>' if r["rules_ref"] else "") + \
                ('<span class="badge" title="글·그림·영상은 사람이 봐야 다음으로 넘어갑니다">🔒 사람 확인</span>'
                 if r["needs_approval"] else "") + \
-               (f'<span class="badge bad">맡을 AI 없음: {e(", ".join(lost))}</span>' if lost else "")
+               (f'<span class="badge bad">맡을 AI 없음: {e(", ".join(lost))}</span>' if lost else "") + wake_badge(store, r)
         hid = f'<input type="hidden" name="id" value="{r["id"]}">'
         switch = form(ctx, "routine_toggle", "routines",
                       f'{hid}<button aria-label="{"끄기" if r["enabled"] else "켜기"}"></button>',
@@ -712,9 +716,8 @@ def claude_card(ctx: Ctx) -> str:
 
 
 def aside_text(hook: str) -> str:
-    """Aside 의 «문 지기» 루틴에 붙일 문구. 짧다 — 할 일의 순서는 서버의 설명서(worker_instructions)가 쥔다."""
-    manifest = hook.replace("/queue", "/api/manifest") if hook else "[PC 문 주소]"
-    return ("이 주소를 열어 JSON 의 worker_instructions 를 그대로 따르세요. 주소는 비밀이니 다른 곳에 적지 마세요.\n" + manifest)
+    """다리 설정에 넣을 주소(설명서 주소). 다리는 여기서 순서와 지시 틀을 읽는다. 비밀번호와 같다."""
+    return hook.replace("/queue", "/api/manifest") if hook else "[PC 문 주소]"
 
 
 def brand_rows(store: Store, brand) -> list[dict]:
@@ -824,6 +827,8 @@ def provider_list(ctx: Ctx) -> str:
 
 
 ASIDE_EVERY = ("1", "2", "5", "10", "30")
+BRIDGE_MAX = ("1", "2", "3")
+BRIDGE_MINUTES = ("5", "10", "20", "30")
 
 
 def ago_word(minutes: float) -> str:
@@ -855,10 +860,32 @@ def job_word(j: dict) -> tuple[str, str]:
         return "", "답함"
     held = j["lease_until"] and j["lease_until"] >= schedule.now().strftime("%Y-%m-%d %H:%M:%S")
     if held and j["progress"]:
-        return "blue", "하는 중 — " + j["progress"][:60]
+        note = j["progress"][:60]
+        return "blue", note if note.startswith("Aside 처리 중") else "Aside 처리 중 — " + note
     if held:
-        return "blue", "Aside 가 가져감 — 분석 중"
-    return "warn", "대기 — Aside 를 기다리는 중"
+        return "blue", "PC 가 받음"
+    return "warn", "보냄 — PC 를 기다리는 중"
+
+
+def wake_badge(store: Store, r: dict) -> str:
+    """(선택 기능) Aside 쪽 깨우기 일정과 이어졌는지. 기본(다리)에서는 아무것도 안 보인다."""
+    if Store.server_ai() or r["example"] or store.settings()["aside_wake"] != "1":
+        return ""
+    state = aside.wake_of(store, r)["state"]
+    return {"needs_link": '<span class="badge warn">Aside 일정 연결 필요 — 다음 동기화 때 자동 연결</span>',
+            "stale": '<span class="badge warn">일정이 바뀜 — 다음 동기화 때 Aside 일정도 맞춰집니다</span>',
+            "linked": '<span class="badge ok">Aside 일정 연결됨</span>'}.get(state, "")
+
+
+def usage_line(ctx: Ctx, big: bool = True) -> str:
+    """다리가 올린 Aside 사용량 — 크게. 돈 표기는 없다."""
+    view = aside.usage_view(ctx.store)
+    if not view:
+        return ""
+    text = f"Aside {view['text']}" if view["readable"] else "Aside 사용량을 받았지만 읽을 수 없는 모양입니다"
+    size = "font-size:17px;font-weight:700" if big else ""
+    return (f'<div class="card" id="usage" style="padding:12px 16px"><div style="{size}">📊 {e(text)}</div>'
+            f'<span class="small muted">{e(view["by"] or "다리")} 가 {e(view["at"][5:])} 에 알려 줌</span></div>')
 
 
 def ask_cards(ctx: Ctx, back: str) -> str:
@@ -880,41 +907,73 @@ def ask_cards(ctx: Ctx, back: str) -> str:
     return out
 
 
+def _answer_of(ctx: Ctx, j: dict) -> str:
+    """Aside 쪽 말풍선의 속."""
+    tone, word = job_word(j)
+    meta = f'<span class="badge {tone}">{e(word)}</span> <span class="small muted">{e(j["provider"])}{e(took_word(j))}</span>'
+    body = ""
+    if j["status"] == "done":
+        result = (j["result"] or "").strip()
+        if j["summary"] and j["summary"].strip() != result:
+            body += f'<div style="margin-top:6px"><b>{e(j["summary"])}</b></div>'
+        if result:
+            body += f'<div style="margin-top:6px;white-space:pre-wrap">{e(result[:4000])}{"…" if len(result) > 4000 else ""}</div>'
+        try:
+            made = json.loads(j["made"] or "[]")
+        except ValueError:
+            made = []
+        if made:
+            body += f'<div style="margin-top:6px"><a class="btn sm" href="{ctx.base}/routines">루틴 보기 ({len(made)}개 만듦)</a></div>'
+    elif j["status"] == "failed":
+        body = f'<div class="small" style="margin-top:6px">까닭: {e((j["result"] or "알 수 없음")[:300])}</div>'
+    elif j["status"] in ("asking", "answered"):
+        body = f'<div style="margin-top:6px">❓ {e(j["question"])}</div>'
+    else:
+        body = '<div class="small muted" style="margin-top:6px">Aside 가 처리 중…</div>' if j["lease_id"] else ""
+    return f'<div class="say ai">{meta}{body}</div>'
+
+
 def live(ctx: Ctx) -> str:
-    """내 PC 에 맡긴 일이 어디까지 갔는지 — 명령 화면이 5초마다 이 조각을 받아 바꿔 끼운다."""
+    """명령 화면의 대화 — 5초마다 이 조각을 받아 바꿔 끼운다. 내 글 → (보냄 · PC 가 받음 · Aside 처리 중) → 답."""
     store = ctx.store
     if Store.server_ai():
         return ""
-    jobs = store.recent_pc_jobs(6)
     asks = ask_cards(ctx, "command")
-    if not jobs:
+    thread = store.latest_thread()
+    turns = store.thread_jobs(thread)
+    others = [j for j in store.recent_pc_jobs(8) if j["thread_id"] != thread or not thread][:5]
+    if not turns and not others:
         return asks
     tone, text = runner.pc_state(store)
-    gap, every = runner.pc_gap(store)
-    waiting = sum(1 for j in jobs if j["status"] == "todo")
-    hint = f' · 보통 {every}분 안에 가져갑니다' if tone == "ok" and waiting else ""
-    rows = ""
-    for j in jobs:
-        jt, word = job_word(j)
-        extra = ""
-        if j["status"] == "done":
-            brief = j["summary"] or (j["result"] or "").strip().splitlines()[0][:160] if (j["summary"] or j["result"]) else ""
-            extra = f'<br><span class="small">{e(brief)}</span>' if brief else ""
+    waiting = len(store.free_jobs())
+    how = f'{ctx.base}/connect' if ctx.who.can_manage else f'{ctx.base}/home#mypc'
+    if tone == "bad":
+        status = (f'<p class="banner warn" role="status" style="margin:8px 0">🖥 <span class="grow">{e(text)}</span>'
+                  f'<a class="btn sm" href="{how}">다리 켜는 법</a></p>')
+    else:
+        status = f'<p class="small"><span class="dot {tone}"></span> {e(text)}</p>'
+    chat = ""
+    for j in turns:
+        mine = j["origin"] or j["title"]
+        if j["parent_id"]:                                   # 물음에 답해 이어진 차례 — 내 말은 그 답이다
             try:
-                made = json.loads(j["made"] or "[]")
-            except ValueError:
-                made = []
-            if made:
-                extra += f' <a class="btn sm" href="{ctx.base}/routines">루틴 보기 ({len(made)}개 만듦)</a>'
-        elif j["status"] == "failed" and j["result"]:
-            extra = f'<br><span class="small muted">까닭: {e(j["result"][:160])}</span>'
+                mine = store.job(j["parent_id"])["result"] or mine
+            except Exception:                                # noqa: BLE001
+                pass
+        chat += f'<div class="say me">{e(mine[:2000])}</div>{_answer_of(ctx, j)}'
+    rows = ""
+    for j in others:
+        jt, word = job_word(j)
+        brief = (j["summary"] or (j["result"] or "").strip().splitlines()[0][:160]) if j["status"] == "done" and (j["summary"] or j["result"]) else ""
+        if j["status"] == "failed" and j["result"]:
+            brief = "까닭: " + j["result"][:160]
         rows += (f'<div class="row" style="padding:6px 0;align-items:flex-start"><span class="grow small" style="overflow-wrap:anywhere">'
-                 f'<b>{e(j["title"][:80])}</b><br><span class="muted">{e(j["provider"])} · {e(j["created"][5:])}{e(took_word(j))}</span>{extra}</span>'
-                 f'<span class="badge {jt}">{e(word)}</span></div>')
-    head = f'Aside 에게 맡긴 일 — 기다리는 일 {waiting}건' if waiting else "Aside 에게 맡긴 일"
-    alert = (f'<p class="banner bad" role="alert" style="margin:8px 0">🖥 {e(text)}</p>' if tone == "bad" and waiting else
-             f'<p class="small"><span class="dot {tone}"></span> {e(text)}{hint}</p>')
-    return (f'{asks}<div class="card" id="waiting"><h2 style="margin:0 0 4px">{head}</h2>{alert}{rows}</div>')
+                 f'<b>{e(j["title"][:80])}</b><br><span class="muted">{e(j["provider"])} · {e(j["created"][5:])}{e(took_word(j))}</span>'
+                 + (f'<br><span class="small">{e(brief)}</span>' if brief else "")
+                 + f'</span><span class="badge {jt}">{e(word)}</span></div>')
+    head = f'Aside 와의 대화 — 기다리는 일 {waiting}건' if waiting else "Aside 와의 대화"
+    more = f'<h3 style="margin:14px 0 2px">그 밖에 맡긴 일</h3>{rows}' if rows and chat else rows
+    return f'{asks}<div class="card" id="waiting"><h2 style="margin:0 0 4px">{head}</h2>{status}{chat}{more}</div>'
 
 
 def waiting_card(ctx: Ctx) -> str:
@@ -924,26 +983,35 @@ def waiting_card(ctx: Ctx) -> str:
 
 
 def aside_steps(ctx: Ctx, box: str) -> str:
-    """Aside 에 붙일 문구와 상태 한 줄."""
+    """«다리» 설치 안내와 상태 한 줄. 다리는 PC 에 떠 있는 AI 없는 작은 프로그램이다."""
     hook = ctx.doors.get("hook", "")
     tone, text = runner.pc_state(ctx.store)
-    every = ctx.store.settings()["aside_interval"] or "5"
-    no_hook = "" if hook else ('<p class="banner warn">서버에 PC 문이 아직 없어 문구의 주소 자리가 비어 있습니다. '
+    on = bool(ctx.store.bridges())
+    no_hook = "" if hook else ('<p class="banner warn">서버에 PC 문이 아직 없어 주소 자리가 비어 있습니다. '
                                '서버를 맡은 분께 알려 주세요(<code>bash deploy/루틴허브.sh</code>).</p>')
+
+    def step(done: bool, body: str) -> str:
+        return f'<div class="check {"done" if done else ""}"><span class="mark"></span><div class="grow">{body}</div></div>'
     return (f'<textarea class="hide" id="{box}">{e(aside_text(hook))}</textarea>'
-            f'<div class="check done"><span class="mark"></span><div class="grow"><b>1. 문구를 복사합니다</b> '
-            f'<button type="button" class="btn sm primary" data-copy="#{box}">Aside 루틴 문구 복사</button></div></div>'
-            '<div class="check"><span class="mark"></span><div class="grow"><b>2. 내 PC 의 Aside 에서 루틴을 하나 만들어 붙여 넣습니다</b>'
-            f'<br><span class="small muted">이 «문 지기» 루틴 하나만 있으면 됩니다. {every}분마다 되풀이로 맞춰 주세요.</span></div></div>'
-            f'{no_hook}<p style="margin:10px 0 0"><span class="dot {tone}"></span> {e(text)}</p>'
-            '<p class="help">문구 안의 주소는 비밀번호와 같습니다. Aside 말고 다른 곳(채팅·메일)에는 붙이지 마세요.</p>')
+            f'<p style="margin:6px 0 10px;font-size:16px"><span class="dot {tone}"></span> <b>{e(text)}</b></p>'
+            + step(on, '<b>1. Aside CLI 를 켭니다</b><br><span class="small muted">Aside 설정 → Developers 에서 CLI 설치 → 터미널에서 '
+                       '<code>aside login</code> → Aside 설정 → Devices 에서 코드 승인.</span>')
+            + step(on, '<b>2. PC 에 «다리» 파일을 두고 실행합니다</b> '
+                       f'<button type="button" class="btn sm primary" data-copy="#{box}">다리에 넣을 주소 복사</button>'
+                       '<br><span class="small muted">파일(<code>routine-hub-bridge.ps1</code>)은 Aside 가 PC 에 만들어 줍니다. '
+                       '복사한 주소는 다리의 설정 파일(또는 환경변수)에만 넣습니다.</span>')
+            + step(on, '<b>3. 로그인할 때 자동으로 켜지게 해 둡니다</b><br><span class="small muted">다리 파일의 안내에 있는 한 줄입니다. '
+                       '위 점이 초록(«다리 연결됨»)이면 끝입니다.</span>')
+            + no_hook
+            + '<p class="help">다리는 AI 가 아닙니다 — 붙어서 기다리는 동안 AI 사용량은 들지 않고, 일이 올 때만 Aside 를 깨웁니다. '
+              '주소는 비밀번호와 같으니 다리 설정 말고 다른 곳(채팅·메일)에는 붙이지 마세요.</p>')
 
 
 def my_pc_card(ctx: Ctx) -> str:
     """고객 화면 — 자기 PC 의 Aside 를 붙이는 곳."""
     return ('<div class="card" id="mypc"><h2 style="margin:0 0 4px">내 PC 연결</h2>'
             '<p class="help">여기서 시킨 일은 <b>내 PC 의 Aside</b> 가 가져가서, 내가 로그인해 둔 구독 계정으로 합니다. '
-            'PC 와 Aside 가 켜져 있을 때만 처리됩니다.</p>' + aside_steps(ctx, "aside-mine") + '</div>')
+            'PC 의 «다리» 가 켜져 있으면 바로 처리됩니다.</p>' + aside_steps(ctx, "aside-mine") + '</div>')
 
 
 PC_PICKS = ("claude", "chatgpt", "gemini", "grok", "perplexity", "nanobanana")
@@ -962,7 +1030,8 @@ def pc_connect(ctx: Ctx) -> str:
                  '일은 내 PC 의 Aside 가 내가 로그인해 둔 구독 계정으로 합니다.</p></div>')
     else:
         first = ('<div class="card"><div class="row"><span class="logo" style="background:#6d5bd0">A</span>'
-                 '<h2 class="grow" style="margin:0">내 PC 의 Aside</h2></div>' + aside_steps(ctx, "aside-main") + '</div>')
+                 '<h2 class="grow" style="margin:0">내 PC 의 Aside</h2></div>' + aside_steps(ctx, "aside-main") + '</div>'
+                 + usage_line(ctx))
     lines = ""
     for key in PC_PICKS:
         brand = BRANDS[key]
@@ -1061,9 +1130,9 @@ def settings(ctx: Ctx) -> str:
                  + tip("서버는 쉬었다 깨어날 때 디스크가 비워집니다. 그래서 장부(화면에서 넣은 키 포함)를 바뀔 때마다 "
                        "버킷에 올려 두고, 켜질 때 받아 옵니다.") + '</p>')
     if not Store.server_ai():
-        every = s["aside_interval"] or "5"
-        picks = "".join(f'<button class="btn {"primary" if m == every else ""}" name="minutes" value="{m}">{m}분</button>'
-                        for m in ASIDE_EVERY)
+        def picks(name: str, values: tuple, now: str, unit: str) -> str:
+            return "".join(f'<label><input class="pick" type="radio" name="{name}" value="{v}" {"checked" if v == now else ""}>'
+                           f'<span class="chip">{v}{unit}</span></label>' for v in values)
         gaps = ""
         for g in store.gaps():
             gaps += (f'<div class="item"><div class="head"><span class="title">{e(g["title"])}</span>'
@@ -1072,14 +1141,32 @@ def settings(ctx: Ctx) -> str:
                      f'<p class="small">{e(g["detail"])}</p>'
                      + (f'<p class="small muted">바라는 것: {e(g["wanted"])}</p>' if g["wanted"] else "")
                      + f'<p class="small muted">{e(g["created"])}</p></div>')
-        extra += ('<h3 style="margin-top:14px">Aside 문 지기</h3>'
-                  + form(ctx, "aside_interval", "settings", f'<div class="row"><span>Aside 가 일을 가져가는 간격</span>{picks}</div>')
-                  + f'<p class="help">지금 {e(every)}분입니다. Aside 의 문 지기 루틴도 {e(every)}분마다로 맞춰 주세요. '
-                    f'{int(every) * 3}분 넘게 안 오면 «Aside 가 안 옵니다» 로 알립니다. 짧을수록 명령을 빨리 가져가지만 Aside 가 자주 깹니다.</p>'
+        tone, text = runner.pc_state(store)
+        wake_on = s["aside_wake"] == "1"
+        extra += ('<h3 style="margin-top:14px">다리</h3>'
+                  f'<p><span class="dot {tone}"></span> {e(text)} · <a href="{ctx.base}/connect">설치 안내</a></p>'
+                  + form(ctx, "bridge_set", "settings",
+                         f'<label class="f">동시에 몇 건까지</label><div class="chips">{picks("max", BRIDGE_MAX, s["bridge_max"] or "1", "건")}</div>'
+                         f'<label class="f">일 하나의 제한 시간</label><div class="chips">{picks("timeout", BRIDGE_MINUTES, s["bridge_timeout"] or "10", "분")}</div>'
+                         '<label class="f" for="quiet">조용한 시간 — 이때는 예약 루틴만 처리합니다</label>'
+                         f'<div class="row"><input type="text" id="quiet" name="quiet" value="{e(s["bridge_quiet"])}" '
+                         'placeholder="예: 02-07 (비우면 쓰지 않음)" style="max-width:220px"><button class="btn">다리 설정 저장</button></div>')
+                  + '<details class="item"><summary>선택 기능 <span class="small muted">다리를 못 쓸 때만</span></summary>'
+                  + form(ctx, "aside_wake", "settings",
+                         f'<div class="row"><span class="grow">Aside 쪽 깨우기 일정으로 돌리기 — 지금 <b>{"켜짐" if wake_on else "꺼짐"}</b></span>'
+                         f'<button class="btn sm">{"끄기" if wake_on else "켜기"}</button></div>')
+                  + '<p class="help">루틴마다 Aside 에 깨우기 루틴을 만들어 그 시각에만 일을 가져가게 합니다(동기화는 하루 2번 09:00·18:00 권장 — '
+                    'Aside 쪽 루틴이 가집니다). 명령은 다음 깨움 때 처리되어 느립니다. 다리가 붙어 있으면 필요 없습니다.</p>'
+                  + (form(ctx, "call_hook", "settings",
+                          '<label class="f" for="callhook">Aside 호출 알림 주소(웹훅)</label><div class="row">'
+                          f'<input type="url" id="callhook" name="url" class="grow" value="{e(s["call_hook"])}" placeholder="비어 있음 — 아무것도 보내지 않습니다">'
+                          '<button class="btn">저장</button></div>')
+                     + '<p class="help">명령이 쌓이면 이 주소로 짧은 알림만 보냅니다(열쇠·내용은 싣지 않습니다). Aside 쪽 메신저 연결을 쓸 수 있게 된 뒤에 씁니다.</p>'
+                     if who.role == OWNER else "") + '</details>'
                   + form(ctx, "door_new", "settings",
                          '<button class="btn danger" data-twice="지금 주소가 바로 막힙니다. 새로 만들까요?">PC 문 열쇠 새로 만들기</button>')
-                  + '<p class="help">주소가 새어 나갔을 때 누릅니다. 지금까지의 주소는 바로 막히고, 연결 화면에서 새 문구를 복사해 '
-                    'Aside 에 다시 붙여야 합니다.</p>'
+                  + '<p class="help">주소가 새어 나갔을 때 누릅니다. 지금까지의 주소는 바로 막히고, 연결 화면에서 새 주소를 복사해 '
+                    '다리 설정에 다시 넣어야 합니다.</p>'
                   + f'<h3 style="margin-top:14px">Aside 가 바라는 기능 {len(store.gaps())}건</h3>'
                   + (gaps or '<p class="help">Aside 가 대시보드에 없는 기능을 만나면 여기에 올립니다. 아직 없습니다.</p>'))
     if adv or extra:
@@ -1134,8 +1221,8 @@ TROUBLE = [
     ("기록에 «놓침» 이 있어요", "서버가 쉬던 동안 지나간 때입니다. 밀린 것을 몰아서 돌리지 않고 가장 최근 것 하나만 돌립니다.", "client"),
     ("왜 답이 바로 안 오나요", "서버는 AI 를 직접 부르지 않고 «할 일» 로 적어 둡니다. 내 PC 의 Aside 가 가져가서 "
      "내 구독 계정으로 하고 결과를 돌려주면 그때 답이 보입니다. PC 와 Aside 가 켜져 있어야 합니다.", "client"),
-    ("«내 PC 가 일을 가져가지 않고 있어요» 가 떠요", "PC 가 꺼져 있거나, Aside 루틴이 되풀이로 맞춰져 있지 않거나, "
-     "Aside 에 붙인 문구가 옛것입니다. 연결 화면(고객은 홈의 «내 PC 연결»)에서 문구를 다시 복사해 붙여 넣어 보세요.", "client"),
+    ("«PC 의 다리가 꺼져 있어요» 가 떠요", "PC 가 꺼져 있거나 «다리» 프로그램이 돌고 있지 않습니다. 다리를 켜면 기다리던 일이 바로 처리됩니다 — "
+     "일은 사라지지 않습니다. 열쇠를 새로 만들었다면 연결 화면(고객은 홈의 «내 PC 연결»)에서 주소를 다시 복사해 다리 설정에 넣으세요.", "client"),
     ("API 키로 서버에 바로 연결은 안 되나요", "쓴 만큼 돈이 드는 방식이라 꺼 두었습니다. 지금은 구독 계정만 씁니다. "
      "구독 로그인을 서버에서 대신 쓰는 것도 그 회사 약관이 허용하지 않을 수 있어 만들지 않았습니다.", "manager"),
     ("다른 AI 가 답했어요", "맡은 AI 가 한도에 닿았거나 막혀서 다음 연결된 AI 로 자동으로 넘어간 것입니다. 기록의 «자세히» 에 까닭이 적힙니다.", "manager"),
@@ -1159,7 +1246,8 @@ def help_page(ctx: Ctx) -> str:
     if manage:
         hand += ('<div class="item"><b>Aside 가 루틴을 만들 수 있어요</b><p class="help">Aside 는 일을 가져가기만 하는 것이 아니라, '
                  '대시보드의 루틴을 직접 만들고 고치고 돌릴 수 있습니다(«이 규칙으로 매일 아침 돌려 줘» 라고 Aside 에게 말하면 됩니다). '
-                 '일정은 대시보드가 쥐고, 때가 되면 Aside 가 가져가 합니다. Aside 가 만든 루틴에는 «Aside 가 만듦» 표시가 붙고, '
+                 '일정은 대시보드가 쥐고, 때가 되면 PC 의 «다리» 가 받아 Aside 에게 시킵니다(다리는 AI 가 아니라서 기다리는 동안 '
+                 'AI 사용량이 들지 않습니다). 명령 화면에서는 채팅하듯 이어서 쓸 수 있습니다. Aside 가 만든 루틴에는 «Aside 가 만듦» 표시가 붙고, '
                  '바꾼 것은 «기록» 의 «Aside 가 바꾼 것» 에서 되돌릴 수 있습니다. 지운 루틴은 7일 동안 휴지통에 있습니다. '
                  'Aside 는 승인·설정·접속키는 건드리지 못합니다 — 승인은 늘 사람이 합니다.</p></div>'
                  '<div class="item"><b>Aside 가 못 한 일</b><p class="help">일은 내 PC 의 Aside 가 구독 계정으로 합니다. '

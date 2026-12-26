@@ -23,6 +23,7 @@ a{color:var(--accent);text-decoration:none}button,input,select,textarea{font:inh
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:18px;margin:0 0 14px}
 .card h2{font-size:17px;margin:0 0 10px}.card h3{font-size:15px;margin:0 0 6px}
 .muted{color:var(--soft)}.small{font-size:13px}.center{text-align:center}
+.say{max-width:88%;width:fit-content;padding:10px 13px;border-radius:14px;margin:8px 0;overflow-wrap:anywhere;font-size:14px}.say.me{margin-left:auto;background:var(--accent);color:#fff;white-space:pre-wrap}.say.ai{background:var(--bg);border:1px solid var(--line)}
 .banner{border-radius:12px;padding:10px 14px;margin:0 0 14px;font-size:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .banner.ok{background:var(--ok-soft);color:#0f6b4b}.banner.bad{background:var(--bad-soft);color:#8f2f17}.banner.warn{background:var(--warn-soft);color:#7a5210}.banner.info{background:var(--accent-soft);color:#1e4fb5}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--line);background:#fff;border-radius:10px;padding:9px 14px;font-weight:700;cursor:pointer;color:var(--ink);min-height:42px}
@@ -98,12 +99,12 @@ JS = r"""
 (function(){
 function $(s,r){return (r||document).querySelector(s)}function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
 // 복사 버튼
-$$('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
+document.addEventListener('click',function(ev){var b=ev.target.closest?ev.target.closest('[data-copy]'):null;if(!b)return;(function(){
   var src=b.dataset.copy, text=src.charAt(0)==='#'?($(src).value||$(src).textContent):src, old=b.textContent;
   function done(){b.textContent='복사했어요 ✓';setTimeout(function(){b.textContent=old},1500)}
   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(done)}
   else{var t=document.createElement('textarea');t.value=text;document.body.appendChild(t);t.select();try{document.execCommand('copy');done()}catch(e){}t.remove()}
-})});
+})()});
 // 두 번 눌러야 지워지는 버튼
 $$('[data-twice]').forEach(function(b){var armed=false,old=b.textContent;b.addEventListener('click',function(ev){
   if(armed)return;ev.preventDefault();armed=true;b.textContent=b.dataset.twice;b.classList.add('arm');
