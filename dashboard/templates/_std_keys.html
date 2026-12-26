@@ -63,6 +63,15 @@
     열리고, 하루 3건까지 만들어 보실 수 있습니다.
     <b>기간이 끝나면 그분이 남긴 글·카테고리는 우리 서버에서 지워집니다.</b>
   </p>
+  {% elif program.id == 'routine-hub' %}
+  {# 17번은 키 주인마다 작업 공간이 따로다. «전부를 쓰십니다» 는 실제 권한과 다르다. #}
+  <p class="help">
+    <strong>판매용</strong> — 돈 주고 사신 분(운영자)입니다. <strong>자기 작업 공간</strong>이
+    따로 열리고, <strong>자기 AI</strong> 를 연결해 쓰며, <strong>자기 고객</strong>에게 키를
+    주고 이용 한도를 정합니다. 내 루틴·글·AI 는 보이지 않습니다.<br>
+    <strong>체험용</strong> — <strong>고객</strong>입니다. 자기 작업 공간에서 명령·루틴·승인만
+    쓰고, 키를 준 사람의 AI 를 <strong>이용 한도 안에서</strong> 씁니다. 기간을 두면 끝날 때 닫힙니다.
+  </p>
   {% else %}
   <p class="help">
     <strong>판매용</strong> — 돈 주고 사신 분입니다. 받은 키로 프로그램 전부를
