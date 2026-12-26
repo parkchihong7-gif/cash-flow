@@ -69,6 +69,12 @@ CREATE TABLE IF NOT EXISTS member_calls(key_id INTEGER, month TEXT, n INTEGER DE
 CREATE TABLE IF NOT EXISTS secrets(provider_id INTEGER PRIMARY KEY, blob TEXT NOT NULL, saved TEXT);
 CREATE TABLE IF NOT EXISTS duty(task TEXT PRIMARY KEY, main TEXT DEFAULT '', backup TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS favorites(id INTEGER PRIMARY KEY, text TEXT NOT NULL, task TEXT DEFAULT '', created TEXT);
+CREATE TABLE IF NOT EXISTS gaps(
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL, detail TEXT DEFAULT '', wanted TEXT DEFAULT '',
+  status TEXT DEFAULT 'open', created TEXT, closed TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS changes(
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, what TEXT DEFAULT '', routine_id INTEGER,
+  before TEXT DEFAULT '', created TEXT, undone INTEGER DEFAULT 0);
 """
 
 CADENCE = {"daily": "매일", "weekly": "매주", "hourly": "매시간", "manual": "손으로"}
@@ -103,6 +109,26 @@ MIGRATIONS = [
     ("pc_jobs", "run_id", "INTEGER"),
     ("pc_jobs", "step", "INTEGER DEFAULT 0"),
     ("pc_jobs", "so_far", "TEXT DEFAULT ''"),
+    # Aside 전용 문 — 일의 종류·급함·임대(누가 언제까지 맡았나)·진행 쪽지·되묻기·결과 묶음
+    ("pc_jobs", "kind", "TEXT DEFAULT 'task'"),
+    ("pc_jobs", "priority", "TEXT DEFAULT 'normal'"),
+    ("pc_jobs", "lease_id", "TEXT DEFAULT ''"),
+    ("pc_jobs", "lease_until", "TEXT DEFAULT ''"),
+    ("pc_jobs", "worker", "TEXT DEFAULT ''"),
+    ("pc_jobs", "progress", "TEXT DEFAULT ''"),
+    ("pc_jobs", "question", "TEXT DEFAULT ''"),
+    ("pc_jobs", "options", "TEXT DEFAULT ''"),
+    ("pc_jobs", "origin", "TEXT DEFAULT ''"),
+    ("pc_jobs", "parent_id", "INTEGER"),
+    ("pc_jobs", "summary", "TEXT DEFAULT ''"),
+    ("pc_jobs", "outputs", "TEXT DEFAULT ''"),
+    ("pc_jobs", "made", "TEXT DEFAULT ''"),
+    ("pc_jobs", "tries", "INTEGER DEFAULT 0"),
+    # 루틴을 누가 만들었나(사장님/Aside), 어떤 Aside 규칙을 따르나, 휴지통에 든 때
+    ("routines", "owner", "TEXT DEFAULT '사장님'"),
+    ("routines", "rules_ref", "TEXT DEFAULT ''"),
+    ("routines", "rules_text", "TEXT DEFAULT ''"),
+    ("routines", "deleted", "TEXT DEFAULT ''"),
     ("providers", "quota_at", "TEXT DEFAULT ''"),
 ]
 
@@ -120,7 +146,10 @@ DEFAULT_SETTINGS = {"ai_label": "1", "notify": "", "last_tick": "",
                     # 7단계 — 텔레그램 대화방 번호(비밀 아님. 봇 토큰은 환경변수에만), 읽은 데까지, 하루 발행 편수
                     "telegram_chat": "", "telegram_offset": "0", "publish_per_day": "3",
                     # 연결 개편 — 담당을 자동으로 나눌지("0" 이면 고급의 담당표대로), PC 가 마지막으로 일을 가져간 때
-                    "duty_auto": "1", "pc_seen": ""}
+                    "duty_auto": "1", "pc_seen": "",
+                    # Aside 문 지기 — 권하는 간격(분), Aside 가 알려 온 간격·이름·판, 열쇠를 새로 만든 횟수
+                    "aside_interval": "5", "aside_told": "", "aside_worker": "", "aside_version": "",
+                    "door_gen": "0"}
 PC_STATUS = {"todo": "기다림", "done": "끝남", "failed": "못 함"}
 
 
@@ -130,6 +159,16 @@ class StoreError(ValueError):
 
 def _now() -> str:
     return schedule.now().strftime("%Y-%m-%d %H:%M")      # 한국 시각
+
+
+def _stamp(plus_minutes: float = 0) -> str:
+    """초까지 적은 때 — 임대처럼 분 단위로는 모자란 곳에 쓴다."""
+    return (schedule.now() + schedule.timedelta(minutes=plus_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+ROUTINE_OWNERS = ("사장님", "Aside")
+TRASH_DAYS = 7
+LEASE_MINUTES = 15
 
 
 class Store:
@@ -531,7 +570,8 @@ class Store:
     # ───────────────────────────────────────────── 루틴
     def add_routine(self, name: str, *, cadence: str = "daily", at: str = "",
                     steps: list[dict] | None = None, deliver: str = "",
-                    needs_approval: bool = True, example: bool = False) -> int:
+                    needs_approval: bool = True, example: bool = False, owner: str = "사장님",
+                    rules_ref: str = "", rules_text: str = "") -> int:
         name = (name or "").strip()
         if not name:
             raise StoreError("루틴 이름을 적어 주세요")
@@ -549,17 +589,118 @@ class Store:
             needs_approval = True
         with self._db() as db:
             cur = db.execute(
-                "INSERT INTO routines(name,cadence,at,steps,deliver,needs_approval,example,created)"
-                " VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO routines(name,cadence,at,steps,deliver,needs_approval,example,created,owner,"
+                "rules_ref,rules_text) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (name, cadence, at.strip(), json.dumps(steps, ensure_ascii=False), deliver.strip(),
-                 int(needs_approval), int(example), _now()))
+                 int(needs_approval), int(example), _now(), owner if owner in ROUTINE_OWNERS else "사장님",
+                 rules_ref.strip()[:120], rules_text.strip()[:6000]))
             return cur.lastrowid
 
-    def routines(self) -> list[dict]:
-        rows = self._rows("SELECT * FROM routines ORDER BY id")
+    def routines(self, trashed: bool = False) -> list[dict]:
+        rows = self._rows("SELECT * FROM routines WHERE " + ("deleted<>''" if trashed else "deleted=''") + " ORDER BY id")
         for row in rows:
             row["step_list"] = json.loads(row["steps"] or "[]")
+            row["made_by"] = "템플릿" if row["example"] else (row["owner"] or "사장님")
         return rows
+
+    def update_routine(self, routine_id: int, **changes) -> dict:
+        """루틴을 고친다. 만들 때와 같은 검사를 거친다. 고치기 전 모습을 돌려준다(되돌리기용)."""
+        before = self.routine(routine_id)
+        allowed = {"name", "cadence", "at", "steps", "deliver", "needs_approval", "enabled", "rules_ref", "rules_text"}
+        new = {k: v for k, v in changes.items() if k in allowed and v is not None}
+        name = str(new.get("name", before["name"])).strip()
+        if not name:
+            raise StoreError("루틴 이름을 적어 주세요")
+        cadence, at = new.get("cadence", before["cadence"]), str(new.get("at", before["at"]))
+        if cadence not in CADENCE:
+            raise StoreError("언제 돌릴지는 매일·매주·매시간·손으로 중에서 고릅니다")
+        steps = [s for s in new.get("steps", before["step_list"]) if (s.get("task") or "").strip()]
+        if not steps:
+            raise StoreError("무엇을 할지 한 단계 이상 적어 주세요")
+        try:
+            schedule.parse(cadence, at)
+        except schedule.ScheduleError as exc:
+            raise StoreError(str(exc)) from None
+        review = bool(new.get("needs_approval", before["needs_approval"]))
+        if any(s["task"] in ALWAYS_REVIEW for s in steps):
+            review = True
+        with self._db() as db:
+            db.execute("UPDATE routines SET name=?, cadence=?, at=?, steps=?, deliver=?, needs_approval=?, enabled=?, "
+                       "rules_ref=?, rules_text=? WHERE id=?",
+                       (name, cadence, at.strip(), json.dumps(steps, ensure_ascii=False),
+                        str(new.get("deliver", before["deliver"])).strip(), int(review),
+                        int(bool(new.get("enabled", before["enabled"]))),
+                        str(new.get("rules_ref", before["rules_ref"])).strip()[:120],
+                        str(new.get("rules_text", before["rules_text"])).strip()[:6000], routine_id))
+        return before
+
+    def trash_routine(self, routine_id: int) -> str:
+        """휴지통에 넣는다. 7일 안에는 되살릴 수 있다. 돌지 않는다."""
+        name = self.routine(routine_id)["name"]
+        with self._db() as db:
+            db.execute("UPDATE routines SET deleted=? WHERE id=?", (_now(), routine_id))
+        return name
+
+    def restore_routine(self, routine_id: int) -> str:
+        with self._db() as db:
+            row = db.execute("SELECT name FROM routines WHERE id=? AND deleted<>''", (routine_id,)).fetchone()
+            if row is None:
+                raise StoreError("휴지통에 그 루틴이 없습니다(7일이 지났거나 이미 되살렸습니다)")
+            db.execute("UPDATE routines SET deleted='' WHERE id=?", (routine_id,))
+            return row["name"]
+
+    def trash(self) -> list[dict]:
+        """휴지통. 7일이 지난 것은 이때 아주 지운다."""
+        limit = (schedule.now() - schedule.timedelta(days=TRASH_DAYS)).strftime("%Y-%m-%d %H:%M")
+        with self._db() as db:
+            db.execute("DELETE FROM routines WHERE deleted<>'' AND deleted<?", (limit,))
+        return self.routines(trashed=True)
+
+    # ───────────────────────────────────────────── Aside 가 바꾼 것(되돌리기) · 바라는 기능
+    def log_change(self, kind: str, what: str, routine_id: int | None = None, before: dict | None = None) -> int:
+        keep = {k: before[k] for k in ("name", "cadence", "at", "step_list", "deliver", "needs_approval", "enabled",
+                                       "rules_ref", "rules_text") if before and k in before}
+        with self._db() as db:
+            return db.execute("INSERT INTO changes(kind,what,routine_id,before,created) VALUES(?,?,?,?,?)",
+                              (kind, what[:300], routine_id, json.dumps(keep, ensure_ascii=False), _now())).lastrowid
+
+    def changes(self, limit: int = 20) -> list[dict]:
+        return self._rows("SELECT * FROM changes ORDER BY id DESC LIMIT ?", limit)
+
+    def undo_change(self, change_id: int) -> str:
+        rows = self._rows("SELECT * FROM changes WHERE id=?", change_id)
+        if not rows or rows[0]["undone"]:
+            raise StoreError("이미 되돌렸거나 없는 기록입니다")
+        c = rows[0]
+        if c["kind"] == "create":
+            self.trash_routine(c["routine_id"])
+        elif c["kind"] == "delete":
+            self.restore_routine(c["routine_id"])
+        else:
+            old = json.loads(c["before"] or "{}")
+            old["steps"] = old.pop("step_list", None)
+            try:
+                self.update_routine(c["routine_id"], **old)
+            except StoreError:
+                raise StoreError("그 루틴이 지금은 없어 되돌리지 못했습니다") from None
+        with self._db() as db:
+            db.execute("UPDATE changes SET undone=1 WHERE id=?", (change_id,))
+        return c["what"]
+
+    def add_gap(self, title: str, detail: str = "", wanted: str = "") -> int:
+        title = (title or "").strip()
+        if not title:
+            raise StoreError("무엇이 부족한지 title 에 한 줄로 적어 주세요")
+        with self._db() as db:
+            return db.execute("INSERT INTO gaps(title,detail,wanted,created) VALUES(?,?,?,?)",
+                              (title[:200], (detail or "")[:4000], (wanted or "")[:2000], _now())).lastrowid
+
+    def gaps(self, only_open: bool = True) -> list[dict]:
+        return self._rows("SELECT * FROM gaps " + ("WHERE status='open' " if only_open else "") + "ORDER BY id DESC LIMIT 100")
+
+    def close_gap(self, gap_id: int) -> None:
+        with self._db() as db:
+            db.execute("UPDATE gaps SET status='done', closed=? WHERE id=?", (_now(), gap_id))
 
     def toggle_routine(self, routine_id: int) -> bool:
         return self._toggle("routines", routine_id)
@@ -748,17 +889,78 @@ class Store:
     # ───────────────────────────────────────────── PC 에서 할 일
     def add_pc_job(self, title: str, body: str, *, task: str = "", provider: str = "",
                    routine_id: int | None = None, run_id: int | None = None, step: int = 0,
-                   so_far: list | None = None) -> int:
+                   so_far: list | None = None, kind: str = "", priority: str = "normal", origin: str = "",
+                   parent_id: int | None = None) -> int:
+        kind = kind or ("routine_run" if run_id and routine_id else "task")
         with self._db() as db:
             return db.execute(
-                "INSERT INTO pc_jobs(title,body,task,provider,routine_id,created,run_id,step,so_far) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pc_jobs(title,body,task,provider,routine_id,created,run_id,step,so_far,kind,priority,"
+                "origin,parent_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 ((title or "PC 할 일").strip()[:200], body, task, provider, routine_id, _now(), run_id, step,
-                 json.dumps(so_far or [], ensure_ascii=False))).lastrowid
+                 json.dumps(so_far or [], ensure_ascii=False), kind, "now" if priority == "now" else "normal",
+                 origin[:20000], parent_id)).lastrowid
 
     def waiting_on_pc(self, routine_id: int) -> bool:
-        """이 루틴이 PC 에 맡긴 일이 아직 안 돌아왔는가."""
-        return bool(self._rows("SELECT 1 FROM pc_jobs WHERE routine_id=? AND status='todo' LIMIT 1", routine_id))
+        """이 루틴이 PC 에 맡긴 일이 아직 안 돌아왔는가(되묻는 중인 것도 포함)."""
+        return bool(self._rows("SELECT 1 FROM pc_jobs WHERE routine_id=? AND status IN ('todo','asking') LIMIT 1",
+                               routine_id))
+
+    def job(self, job_id: int) -> dict:
+        rows = self._rows("SELECT * FROM pc_jobs WHERE id=?", job_id)
+        if not rows:
+            raise StoreError("그 번호의 일이 없습니다")
+        return rows[0]
+
+    def free_jobs(self) -> list[dict]:
+        """지금 가져갈 수 있는 일 — 아직 안 끝났고, 아무도 맡지 않았거나 맡은 시간이 지난 것. 급한 것이 먼저."""
+        return self._rows("SELECT * FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) "
+                          "ORDER BY (priority='now') DESC, id", _stamp())
+
+    def claim_jobs(self, limit: int = 3, worker: str = "") -> list[dict]:
+        """일을 맡는다(15분 임대). 한 번에 한 일꾼만 — 같은 일이 두 번 나가지 않는다."""
+        import secrets as _secrets
+        until = _stamp(LEASE_MINUTES)
+        got = []
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT id FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) "
+                              "ORDER BY (priority='now') DESC, id LIMIT ?", (_stamp(), max(1, min(int(limit), 10)))).fetchall()
+            for row in rows:
+                lease = _secrets.token_hex(8)
+                db.execute("UPDATE pc_jobs SET lease_id=?, lease_until=?, worker=? WHERE id=?",
+                           (lease, until, worker[:60], row["id"]))
+                got.append(row["id"])
+        return [self.job(i) for i in got]
+
+    def touch_job(self, job_id: int, **changes) -> None:
+        allowed = {"progress", "lease_until", "lease_id", "question", "options", "status", "summary", "outputs",
+                   "made", "tries", "run_id", "priority"}
+        clean = {k: v for k, v in changes.items() if k in allowed}
+        if clean:
+            with self._db() as db:
+                db.execute(f"UPDATE pc_jobs SET {', '.join(k + '=?' for k in clean)} WHERE id=?",
+                           (*clean.values(), job_id))
+
+    def asking(self) -> list[dict]:
+        return self._rows("SELECT * FROM pc_jobs WHERE status='asking' ORDER BY id")
+
+    def answer_job(self, job_id: int, answer: str) -> int:
+        """Aside 의 물음에 답한다. 문맥(물음과 답)을 붙인 새 일이 급한 일로 다시 나간다."""
+        answer = (answer or "").strip()
+        if not answer:
+            raise StoreError("답을 적어 주세요")
+        job = self.job(job_id)
+        if job["status"] != "asking":
+            raise StoreError("이미 답했거나 끝난 일입니다")
+        body = f"{job['body']}\n\n[Aside 가 물은 것]\n{job['question']}\n\n[사장님의 답]\n{answer[:4000]}"
+        new = self.add_pc_job(job["title"], body, task=job["task"], provider=job["provider"],
+                              routine_id=job["routine_id"], run_id=job["run_id"], step=job["step"],
+                              so_far=json.loads(job["so_far"] or "[]"), kind=job["kind"], priority="now",
+                              origin=job["origin"], parent_id=job_id)
+        with self._db() as db:
+            db.execute("UPDATE pc_jobs SET status='answered', result=?, finished=? WHERE id=?",
+                       (answer[:4000], _now(), job_id))
+        return new
 
     def recent_pc_jobs(self, limit: int = 6) -> list[dict]:
         return self._rows("SELECT * FROM pc_jobs ORDER BY id DESC LIMIT ?", limit)

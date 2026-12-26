@@ -949,7 +949,8 @@ def test_PC_계정에_간_일은_할_일로_쌓이고_결과가_돌아온다(des
     assert runner.pc_done(desk, job["id"], "This sentence.")["status"] == "ok"
     assert desk.pc_jobs() == [] and desk.counts()["pc"] == 0
     run = desk.runs()[0]
-    assert run["source"] == "PC" and "This sentence." in run["result"] and runner.AI_MARK in run["result"]
+    assert run["id"] == out["run_id"] and run["status"] == "ok" and len(desk.runs()) == 1    # 시킨 그 줄이 «성공» 으로 바뀐다
+    assert "This sentence." in run["result"] and runner.AI_MARK in run["result"]
     with pytest.raises(StoreError):
         runner.pc_done(desk, job["id"], "또")                 # 두 번 받지 않는다
 
@@ -2216,7 +2217,7 @@ def test_여러_단계_루틴은_PC_가_결과를_돌려줄_때마다_다음_단
     first = runner.run_routine(store, rid, source="예약")
     assert first["status"] == "pc" and len(store.pc_jobs()) == 1
     assert runner.run_routine(store, rid, source="예약")["status"] == "skipped"      # PC 가 안 가져간 동안 쌓이지 않는다
-    assert store.runs(5)[0]["status"] == "missed" and len(store.pc_jobs()) == 1
+    assert all(r["status"] != "missed" for r in store.runs(5)) and len(store.pc_jobs()) == 1   # «놓침» 이 아니라 대기
     one = store.pc_jobs()[0]
     assert one["step"] == 1 and "오늘 소식을 모아 줘" in one["body"]
     out = runner.pc_done(store, one["id"], "소식 세 가지: 가, 나, 다")
@@ -2255,7 +2256,8 @@ def test_PC_전용_연결_화면은_연결_한_번과_문구_복사뿐이다(pcs
     where = _post(boss, BOSS, "connect_pc", _back="connect", brand="aside").headers["location"]
     assert "ok=" in where
     page = boss.get(f"{BOSS}/connect").text
-    assert "Aside 루틴 문구 복사" in page and f"/hook/{PC_DOOR}/queue" in page
+    assert "Aside 루틴 문구 복사" in page and f"/hook/{PC_DOOR}/api/manifest" in page
+    assert "worker_instructions" in page and "발행할 글" not in page                 # 문구는 짧다 — 순서는 서버가 쥔다
     assert "대기 중 — 내 PC 가 아직 일을 가져간 적이 없어요" in page
     assert "서버는 AI 회사를 직접 부르지 않습니다" in page and "어느 구독으로 시킬까요" in page
     assert "err=" in _post(boss, BOSS, "connect", _back="connect", brand="claude", code=REAL_LOOKING_C).headers["location"]
@@ -2270,7 +2272,8 @@ def test_명령은_PC_를_기다렸다가_결과가_오면_답이_보인다(pcsi
     where = _post(boss, BOSS, "command", _back="command", text="가게 소개를 세 줄로", task="글쓰기").headers["location"]
     assert "ok=" in where
     page = boss.get(f"{BOSS}/command").text
-    assert "기다리는 일 1건" in page and "data-refresh=20" in page and "PC 를 기다리는 중" in page
+    assert "기다리는 일 1건" in page and 'data-live="/routine/part/live"' in page and "대기 — Aside 를 기다리는 중" in page
+    assert "Aside 에게 바로 시키기" in page and "보통 5분 안에 가져갑니다" not in page   # 아직 한 번도 안 왔다
     assert "내 PC 가 일을 가져가지 않고 있어요" in page                              # 아직 한 번도 안 다녀갔다
     queue = boss.get(f"/hook/{PC_DOOR}/queue.json").json()
     job = queue["pc_jobs"][0]
@@ -2278,7 +2281,8 @@ def test_명령은_PC_를_기다렸다가_결과가_오면_답이_보인다(pcsi
     sent = boss.post(f"/hook/{PC_DOOR}/pc_done", data={"id": job["id"], "result": "작지만 따뜻한 가게입니다."})
     assert sent.status_code == 200
     page = boss.get(f"{BOSS}/command").text
-    assert "작지만 따뜻한 가게입니다." in page and "data-refresh" not in page and "끝남" in page
+    assert "작지만 따뜻한 가게입니다." in page and "완료" in page and "기다리는 일" not in page
+    assert "작지만 따뜻한 가게입니다." in boss.get(f"{BOSS}/part/live").text
     assert "내 PC 가 일을 가져가지 않고 있어요" not in page
     assert "연결됨 — 내 PC 가 방금 일을 가져갔어요" in boss.get(f"{BOSS}/connect").text
     assert not fake.calls
@@ -2294,9 +2298,9 @@ def test_작업_공간마다_PC_문이_따로이고_남의_일은_보이지_않�
     assert "ok=" in _post(operator, DOOR, "connect_pc", _back="connect", brand="aside").headers["location"]
     op_door, guest_door, other_door = (mount.door_for(n) for n in (op_id, guest_id, other_id))
     assert len({PC_DOOR, op_door, guest_door, other_door}) == 4
-    assert f"/hook/{op_door}/queue" in operator.get(f"{DOOR}/connect").text
+    assert f"/hook/{op_door}/api/manifest" in operator.get(f"{DOOR}/connect").text
     home_page = guest.get(f"{DOOR}/home").text                                       # 고객은 홈에서 자기 PC 를 붙인다
-    assert "내 PC 연결" in home_page and f"/hook/{guest_door}/queue" in home_page
+    assert "내 PC 연결" in home_page and f"/hook/{guest_door}/api/manifest" in home_page
     assert op_door not in home_page and PC_DOOR not in home_page
     assert guest.get(f"{DOOR}/connect").status_code == 303                           # 연결 화면은 여전히 없다
     assert "ok=" in _post(guest, DOOR, "command", _back="command", text="자기소개서 첫 문단", task="글쓰기").headers["location"]
@@ -2331,3 +2335,351 @@ def test_깨우기도_PC_전용에서는_AI_를_부르지_않고_할_일만_남�
     done = runner.tick(store, at=day + schedule.timedelta(minutes=1), transport=fake)
     assert [d["status"] for d in done] == ["pc"] and len(store.pc_jobs()) == 1
     assert store.pc_jobs()[0]["routine_id"] == rid and not fake.calls
+
+
+# ════════════════════════════════════════════════ Aside 전용 문 — 가짜 Aside 일꾼으로
+class Worker:
+    """가짜 Aside. 열쇠가 든 주소로 JSON 을 주고받는다."""
+
+    def __init__(self, client, key=PC_DOOR, name="aside-test"):
+        self.client, self.base, self.name = client, f"/hook/{key}/api", name
+
+    def get(self, path, **query):
+        return self.client.get(f"{self.base}/{path}", params=query)
+
+    def send(self, method, path, **body):
+        return self.client.request(method, f"{self.base}/{path}", json=body)
+
+    def post(self, path, **body):
+        return self.send("POST", path, **body)
+
+    def claim(self, limit=3):
+        return self.get("jobs", claim=1, limit=limit, worker=self.name).json()["jobs"]
+
+
+@pytest.fixture
+def aside_pc(pcsite, monkeypatch):
+    from routine_hub import mount
+    boss, enter, fake = pcsite
+    mount._hits.clear()
+    _post(boss, BOSS, "connect_pc", _back="connect", brand="aside")
+    return boss, enter, Worker(boss), fake
+
+
+@pc_only
+def test_설명서가_모든_문을_설명하고_적힌_문은_다_열린다(aside_pc):
+    from routine_hub import aside
+    boss, _, w, _ = aside_pc
+    m = w.get("manifest").json()
+    assert m["version"] == aside.VERSION and m["timezone"] == "Asia/Seoul" and m["limits"]["max_steps"] == 3
+    assert {t["name"] for t in m["tasks"]} == set(TASK_NAMES) and "작성" in m["tasks"][2]["synonyms"]
+    assert "변화 확인" in {k["name"] for k in m["step_kinds"]}
+    assert "claim=1" in m["worker_instructions"] and "needs_input" in m["worker_instructions"]
+    assert any("승인" in c for c in m["rules"]["cannot"]) and "FREQ=DAILY;BYHOUR=8;BYMINUTE=0" in m["schedule"]["examples"]
+    told = {(e["method"], e["path"]) for e in m["endpoints"]}
+    assert told == {(method, path) for method, path, *_ in aside.ENDPOINTS} and len(told) == 19
+    rid = w.post("routines", name="설명서 시험", schedule="손으로",
+                 steps=[{"task": "요약", "instruction": "정리"}]).json()["routine"]["id"]
+    w.post("command", text="시험용 일")
+    for e in sorted(m["endpoints"], key=lambda e: e["method"] == "DELETE"):    # 적어 둔 문은 «없는 문(404)» 이 아니다
+        path = e["path"].removeprefix("api/").replace("<id>", str(rid) if "routines" in e["path"] else "1")
+        if e["method"] == "GET" and path == "wait":
+            path += "?timeout=0"
+        got = boss.request(e["method"], f"{w.base}/{path}", json={"confirm": True, "question": "?", "result": "r",
+                                                                  "title": "t", "text": "x", "note": "n"})
+        assert got.status_code != 404 and got.status_code < 500, (e["method"], e["path"], got.status_code)
+    lost = w.get("nothing").json()
+    assert lost["error"] and "manifest" in lost["hint"]
+
+
+@pc_only
+def test_열쇠가_틀리면_문이_없는_것처럼_답한다(aside_pc):
+    boss, _, w, _ = aside_pc
+    assert boss.get("/hook/not-the-door-000000000000000000000/api/manifest").status_code == 404
+    assert boss.get(f"/hook/w0-{'0' * 40}/api/state").status_code == 404
+    assert boss.post("/hook/not-the-door-000000000000000000000/api/command", json={"text": "x"}).status_code == 404
+    assert w.get("state").status_code == 200
+
+
+@pc_only
+def test_일은_겹치지_않게_임대되고_임대가_끝나면_다시_나온다(aside_pc):
+    boss, _, w, _ = aside_pc
+    for n in range(4):
+        runner.run_command(Store(), f"일 {n}", "요약", priority="normal")
+    assert len(w.get("jobs").json()["jobs"]) == 4                              # 보기만 하면 임대되지 않는다
+    first = w.claim(limit=3)
+    assert [j["title"] for j in first] == ["일 0", "일 1", "일 2"] and all(j["lease_id"] for j in first)
+    assert len({j["lease_id"] for j in first}) == 3
+    other = Worker(boss, name="aside-둘째")
+    assert [j["title"] for j in other.claim()] == ["일 3"] and other.claim() == []   # 같은 일은 두 번 안 나간다
+    store = Store()
+    store.touch_job(first[0]["id"], lease_until="2020-01-01 00:00:00")          # 15분이 지났다
+    again = other.claim()
+    assert [j["id"] for j in again] == [first[0]["id"]] and again[0]["lease_id"] != first[0]["lease_id"]
+    late = w.post(f"jobs/{first[0]['id']}/done", lease_id=first[0]["lease_id"], result="늦은 답")
+    assert late.status_code == 409 and "새로 가져오세요" in late.json()["hint"]   # 옛 임대로는 못 올린다
+    assert w.post(f"jobs/{first[1]['id']}/progress", note="자료 읽는 중").json()["ok"]
+    assert "하는 중 — 자료 읽는 중" in boss.get(f"{BOSS}/part/live").text
+    done = other.post(f"jobs/{again[0]['id']}/done", lease_id=again[0]["lease_id"], summary="세 줄 요약", result="가. 나. 다.")
+    assert done.json()["ok"] and other.post(f"jobs/{again[0]['id']}/done", result="또").status_code == 409
+
+
+@pc_only
+def test_화면에서_시킨_명령이_급한_일로_먼저_나오고_원문이_실려_간다(aside_pc):
+    boss, _, w, _ = aside_pc
+    assert w.post("command", text="천천히 해도 되는 일", task="정리").json()["job"]   # 동의어 «정리» → 요약
+    _post(boss, BOSS, "command", _back="command", text="매일 아침 8시에 소식 정리해 줘", task="단순 정보 확인")
+    got = w.claim(limit=1)[0]
+    assert got["kind"] == "command" and got["priority"] == "now" and got["original"] == "매일 아침 8시에 소식 정리해 줘"
+    assert "분석" in got["note"]
+    assert "Aside 가 가져감 — 분석 중" in boss.get(f"{BOSS}/part/live").text
+    made = w.post("routines", name="아침 소식 정리", schedule="FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
+                  steps=[{"task": "조사", "instruction": "오늘 소식을 모은다"}, {"task": "정리", "instruction": "세 줄로"}],
+                  rules_ref="morning-brief", rules_text="출처를 적는다").json()["routine"]
+    assert made["owner"] == "Aside" and made["schedule"] == "매일 08:00" and made["next_run"]
+    assert [s["task"] for s in made["steps"]] == ["웹사이트 조사", "요약"]
+    end = w.post(f"jobs/{got['id']}/done", lease_id=got["lease_id"], summary="매일 08:00 에 도는 루틴을 만들었습니다",
+                 created_routines=[made["id"]])
+    assert end.json()["ok"]
+    live = boss.get(f"{BOSS}/part/live").text
+    assert "매일 08:00 에 도는 루틴을 만들었습니다" in live and "루틴 보기 (1개 만듦)" in live and "완료" in live
+    run = [r for r in Store().runs() if r["title"] == "매일 아침 8시에 소식 정리해 줘"][0]
+    assert run["status"] == "ok"                                                # 시킨 그 줄이 «성공» 으로
+    page = boss.get(f"{BOSS}/routines").text
+    assert "Aside 가 만듦" in page and "규칙: morning-brief" in page
+    rest = w.claim()[0]
+    assert rest["kind"] == "command" and rest["priority"] == "normal" and rest["task"] == "요약"
+
+
+@pc_only
+def test_Aside_가_되물으면_화면에_답_칸이_뜨고_답하면_문맥이_붙어_다시_나온다(aside_pc):
+    boss, _, w, _ = aside_pc
+    _post(boss, BOSS, "command", _back="command", text="블로그 글 하나 써 줘", task="글쓰기")
+    job = w.claim()[0]
+    asked = w.post(f"jobs/{job['id']}/needs_input", lease_id=job["lease_id"], question="어느 블로그에 올릴 글인가요?",
+                   options=["네이버", "티스토리"])
+    assert asked.json()["ok"] and w.claim() == []                              # 답이 올 때까지 다시 나가지 않는다
+    for page in (boss.get(f"{BOSS}/home").text, boss.get(f"{BOSS}/command").text):
+        assert "Aside 가 묻고 있어요" in page and "어느 블로그에 올릴 글인가요?" in page and 'value="네이버"' in page
+    assert w.get("state").json()["asking"] == 1
+    assert "ok=" in _post(boss, BOSS, "aside_answer", _back="command", id=job["id"], pick="네이버").headers["location"]
+    assert "Aside 가 묻고 있어요" not in boss.get(f"{BOSS}/home").text
+    back = w.claim()[0]
+    assert back["id"] != job["id"] and back["priority"] == "now" and back["kind"] == "command"
+    assert "[Aside 가 물은 것]\n어느 블로그에 올릴 글인가요?" in back["instructions"] and "[사장님의 답]\n네이버" in back["instructions"]
+    w.post(f"jobs/{back['id']}/done", lease_id=back["lease_id"], result="네이버용 글 초안입니다.")
+    assert "네이버용 글 초안입니다." in Store().approvals("draft")[0]["body"]  # 글은 승인함을 거친다
+    assert "err=" in _post(boss, BOSS, "aside_answer", id=job["id"], answer="또").headers["location"]
+
+
+@pc_only
+def test_루틴_시각이_되면_routine_run_일이_생기고_늦게_와도_하나만_기다린다(aside_pc):
+    from routine_hub import schedule
+    boss, _, w, _ = aside_pc
+    rid = w.post("routines", name="아침 글", schedule="매일 08:00", rules_ref="blog-auto-posting", rules_text="존댓말, 800자",
+                 steps=[{"task": "조사", "instruction": "소식을 모은다"}, {"task": "작성", "instruction": "글을 쓴다"}]
+                 ).json()["routine"]["id"]
+    store = Store()
+    day = schedule.now().replace(hour=8, minute=0, second=0, microsecond=0)
+    store.set_setting("last_tick", (day - schedule.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M"))
+    assert [d["status"] for d in runner.tick(store, at=day + schedule.timedelta(minutes=1))] == ["pc"]
+    assert runner.run_routine(store, rid, source="예약")["status"] == "skipped"   # Aside 가 늦어도 «놓침» 이 아니라 그 하나가 기다린다
+    assert len(store.pc_jobs()) == 1 and all(r["status"] != "missed" for r in store.runs())
+    job = w.claim()[0]
+    assert job["kind"] == "routine_run" and job["step"] == 1 and job["steps_total"] == 2
+    assert job["routine"]["rules_text"] == "존댓말, 800자" and job["routine"]["owner"] == "Aside" and job["previous"] == []
+    assert job["history"][0]["status"] == "pc"
+    assert w.post(f"jobs/{job['id']}/done", lease_id=job["lease_id"], result="소식 가, 나").json()["status"] == "pc"
+    two = w.claim()[0]
+    assert two["step"] == 2 and two["previous"][0]["result"] == "소식 가, 나" and two["task"] == "글쓰기"
+    w.post(f"jobs/{two['id']}/done", lease_id=two["lease_id"], result="완성한 글")
+    assert "완성한 글" in store.approvals("draft")[0]["body"]
+    ran = w.post(f"routines/{rid}/run").json()
+    assert ran["status"] == "pc" and w.claim()[0]["kind"] == "routine_run"
+
+
+@pc_only
+def test_Aside_가_만든_루틴은_표시되고_되돌리고_휴지통에서_되살린다(aside_pc):
+    boss, _, w, _ = aside_pc
+    mine = Store().add_routine("사장님 루틴", cadence="manual", steps=[{"task": "요약", "prompt": "정리"}])
+    made = w.post("routines", name="주간 정리", schedule="매주 월 09:00", steps=[{"task": "요약", "instruction": "지난주 정리"}])
+    assert made.status_code == 201
+    rid = made.json()["routine"]["id"]
+    owners = {r["name"]: r["owner"] for r in w.get("routines").json()["routines"]}
+    assert owners == {"사장님 루틴": "사장님", "주간 정리": "Aside"}
+    assert w.send("PATCH", f"routines/{rid}", schedule="매주 금 18:00", name="주간 마감 정리").json()["routine"]["schedule"] == "매주 금 18:00"
+    assert w.post(f"routines/{rid}/toggle").json() == {"enabled": False}
+    records = boss.get(f"{BOSS}/records").text
+    assert "Aside 가 바꾼 것" in records and "Aside 가 함 — 루틴 «주간 정리» 만듦" in records and "되돌리기" in records
+    change = [c for c in Store().changes() if c["kind"] == "update" and "고침" in c["what"]][0]
+    assert "ok=" in _post(boss, BOSS, "aside_undo", _back="records", id=change["id"]).headers["location"]
+    back = Store().routine(rid)
+    assert back["name"] == "주간 정리" and back["at"] == "월 09:00" and back["enabled"]      # 고치기 전으로
+    assert "err=" in _post(boss, BOSS, "aside_undo", id=change["id"]).headers["location"]      # 두 번은 안 된다
+    refused = w.send("DELETE", f"routines/{mine}")
+    assert refused.status_code == 409 and "confirm" in refused.json()["hint"]                  # 사장님 것은 확인이 있어야
+    assert w.send("DELETE", f"routines/{rid}").json()["ok"]
+    assert w.send("DELETE", f"routines/{mine}", confirm=True).json()["ok"]
+    assert w.get("routines").json()["routines"] == [] and len(w.get("routines", trash=1).json()["routines"]) == 2
+    assert runner.tick(Store()) == []                                                          # 휴지통의 루틴은 돌지 않는다
+    page = boss.get(f"{BOSS}/routines").text
+    assert "휴지통 2개" in page and "되살리기" in page
+    assert "ok=" in _post(boss, BOSS, "routine_restore", _back="routines", id=mine).headers["location"]
+    assert [r["name"] for r in Store().routines()] == ["사장님 루틴"]
+    store = Store()
+    with store._db() as db:
+        db.execute("UPDATE routines SET deleted='2020-01-01 00:00' WHERE id=?", (rid,))
+    assert store.trash() == []                                                                 # 7일이 지나면 아주 지운다
+
+
+@pc_only
+def test_글_단계가_있으면_사람_확인이_강제되고_틀린_요청은_고칠_길을_알려_준다(aside_pc):
+    boss, _, w, _ = aside_pc
+    made = w.post("routines", name="자동 글", schedule="매일 07:30", review=False,
+                  steps=[{"task": "글쓰기", "instruction": "오늘의 글"}]).json()
+    assert made["routine"]["review"] is True and "사람 확인" in made["note"]
+    free = w.post("routines", name="자동 요약", schedule="매시간 30", review=False,
+                  steps=[{"task": "요약", "instruction": "메모 정리"}]).json()["routine"]
+    assert free["review"] is False and free["schedule"] == "매시간 30"
+    assert w.send("PATCH", f"routines/{free['id']}", steps=[{"task": "그림", "instruction": "표지"}]).json()["routine"]["review"] is True
+    for body, word in (({"name": "x", "schedule": "매일 25:00", "steps": [{"task": "요약"}]}, "한국 시각"),
+                       ({"name": "x", "schedule": "FREQ=MONTHLY;BYMONTHDAY=1", "steps": [{"task": "요약"}]}, "FREQ"),
+                       ({"name": "x", "schedule": "손으로", "steps": [{"task": "춤추기"}]}, "글쓰기"),
+                       ({"name": "x", "schedule": "손으로", "steps": [{"task": "요약"}] * 4}, "3단계"),
+                       ({"name": "x", "schedule": "손으로", "steps": [{"task": "요약", "account": "없는 계정"}]}, "Aside"),
+                       ({"name": "x", "schedule": "손으로", "steps": [{"task": "변화 확인", "instruction": "봐 줘"}]}, "https://"),
+                       ({"name": "", "schedule": "손으로", "steps": [{"task": "요약"}]}, "name")):
+        got = w.post("routines", **body)
+        assert got.status_code == 400 and got.json()["error"] and word in got.json()["hint"], body
+    assert len(w.get("routines").json()["routines"]) == 2
+
+
+@pc_only
+def test_그림_결과는_주소로만_받고_승인함을_거친다(aside_pc):
+    boss, _, w, _ = aside_pc
+    _post(boss, BOSS, "command", _back="command", text="표지 그림 주소 찾아 줘", task="단순 정보 확인")
+    job = w.claim()[0]
+    bad = w.post(f"jobs/{job['id']}/done", outputs=[{"kind": "image", "title": "표지", "url": "file:///c/x.png"}])
+    assert bad.status_code == 400 and "https" in bad.json()["hint"]
+    ok = w.post(f"jobs/{job['id']}/done", summary="표지 한 장", outputs=[{"kind": "image", "title": "표지", "url": "https://img.example/1.png"}])
+    assert ok.json()["ok"] and "https://img.example/1.png" in Store().approvals("draft")[0]["body"]
+
+
+@pc_only
+def test_못_한_일은_다시_해_볼_수_있으면_대기열로_돌아간다(aside_pc):
+    boss, _, w, _ = aside_pc
+    _post(boss, BOSS, "command", _back="command", text="요약해 줘", task="요약")
+    job = w.claim()[0]
+    for left in (2, 1):
+        assert w.post(f"jobs/{job['id']}/failed", reason="사이트가 느림", retryable=True).json()["retries_left"] == left
+        assert w.claim()[0]["id"] == job["id"]
+    w.post(f"jobs/{job['id']}/failed", reason="사이트가 느림", retryable=True)     # 세 번째는 실패로 닫는다
+    assert w.claim() == [] and "실패" in boss.get(f"{BOSS}/part/live").text
+    assert [r for r in Store().runs() if r["title"] == "요약해 줘"][0]["status"] == "failed"
+
+
+@pc_only
+def test_부족한_점을_올리면_설정_고급에_보이고_처리됨으로_닫는다(aside_pc):
+    boss, _, w, _ = aside_pc
+    assert w.post("gaps", title="").status_code == 400
+    gid = w.post("gaps", title="루틴 단계를 5개까지", detail="블로그 규칙이 5단계입니다", wanted="max_steps 5").json()["gap"]
+    assert w.get("state").json()["gaps"][0]["title"] == "루틴 단계를 5개까지"
+    page = boss.get(f"{BOSS}/settings").text
+    assert "Aside 가 바라는 기능 1건" in page and "루틴 단계를 5개까지" in page and "블로그 규칙이 5단계입니다" in page
+    assert "ok=" in _post(boss, BOSS, "gap_done", _back="settings", id=gid).headers["location"]
+    assert "Aside 가 바라는 기능 0건" in boss.get(f"{BOSS}/settings").text
+    assert w.get("gaps").json()["gaps"][0]["status"] == "done"
+
+
+@pc_only
+def test_Aside_가_간격의_세_배를_넘겨_안_오면_빨갛게_알린다(aside_pc):
+    from routine_hub import schedule
+    boss, _, w, _ = aside_pc
+    beat = w.post("heartbeat", worker="aside-pc", interval_min=2, version="7").json()
+    assert beat["ok"] and beat["recommended_interval_min"] == 5
+    aside_state = w.get("state").json()["aside"]
+    assert aside_state == {**aside_state, "interval_min": 2, "worker": "aside-pc", "version": "7", "late": False}
+    _post(boss, BOSS, "command", _back="command", text="요약해 줘", task="요약")
+    assert "보통 2분 안에 가져갑니다" in boss.get(f"{BOSS}/command").text
+    store = Store()
+    store.set_setting("pc_seen", (schedule.now() - schedule.timedelta(minutes=12)).strftime("%Y-%m-%d %H:%M"))
+    page = boss.get(f"{BOSS}/command").text
+    assert re.search(r"Aside 가 1[23]분째 안 옵니다 — PC 와 Aside 를 확인하세요", page) and 'class="banner bad"' in page
+    assert "내 PC 가 일을 가져가지 않고 있어요" in boss.get(f"{BOSS}/home").text
+    assert w.get("state").json()["aside"]["late"] is True                       # 보기만 해서는 다녀간 것이 아니다
+    w.claim()
+    assert w.get("state").json()["aside"]["late"] is False                      # 일을 가져가면 다시 초록
+    assert "안 옵니다" not in boss.get(f"{BOSS}/command").text
+    assert "ok=" in _post(boss, BOSS, "aside_interval", _back="settings", minutes="10").headers["location"]
+    assert "err=" in _post(boss, BOSS, "aside_interval", minutes="7").headers["location"]
+    assert w.post("heartbeat", worker="aside-pc").json()["recommended_interval_min"] == 10
+    _post(boss, BOSS, "command", _back="command", text="하나 더", task="요약")
+    assert w.get("wait", timeout=0).json()["jobs"] == 1
+
+
+@pc_only
+def test_막아_둔_일은_Aside_열쇠로_못_한다(aside_pc):
+    boss, _, w, _ = aside_pc
+    _post(boss, BOSS, "command", _back="command", text="글 써 줘", task="글쓰기")
+    job = w.claim()[0]
+    w.post(f"jobs/{job['id']}/done", result="초안")
+    approval = Store().approvals("draft")[0]
+    for method, path in (("POST", f"approvals/{approval['id']}/approve"), ("GET", "approvals"), ("POST", "settings"),
+                         ("PATCH", "settings"), ("GET", "keys"), ("POST", "members/1"), ("POST", "providers"),
+                         ("DELETE", "providers/1"), ("POST", "connect")):
+        got = w.send(method, path, value="1")
+        assert got.status_code == 403 and got.json()["hint"], (method, path)
+    assert Store().approvals("draft")[0]["id"] == approval["id"]                # 승인은 사람이 화면에서만
+    assert boss.post(f"/hook/{PC_DOOR}/decide", data={"id": approval["id"]}).status_code in (400, 404)
+
+
+@pc_only
+def test_고객마다_Aside_문이_따로이고_서로의_일도_루틴도_못_본다(aside_pc):
+    from routine_hub import mount
+    boss, enter, w, _ = aside_pc
+    operator, op_id = enter("학원", role="admin")
+    _post(operator, DOOR, "connect_pc", _back="connect", brand="aside")
+    one, one_id = enter("수강생 하나", issued_by=op_id)
+    two, two_id = enter("수강생 둘", issued_by=op_id)
+    one.get(f"{DOOR}/home"), two.get(f"{DOOR}/home")
+    w1, w2 = Worker(boss, mount.door_for(one_id)), Worker(boss, mount.door_for(two_id))
+    _post(one, DOOR, "command", _back="command", text="하나의 자기소개서", task="요약")
+    assert w1.post("routines", name="하나의 루틴", schedule="손으로", steps=[{"task": "요약", "instruction": "정리"}]).status_code == 201
+    assert w2.claim() == [] and w.claim() == [] and Worker(boss, mount.door_for(op_id)).claim() == []
+    assert w2.get("routines").json()["routines"] == [] and w.get("routines").json()["routines"] == []
+    mine = w1.claim()
+    assert [j["original"] for j in mine] == ["하나의 자기소개서"]
+    assert w2.post(f"jobs/{mine[0]['id']}/done", result="남의 답").status_code == 404      # 남의 일 번호로는 못 올린다
+    assert w1.post(f"jobs/{mine[0]['id']}/done", result="하나의 답").json()["ok"]
+    assert "하나의 답" in one.get(f"{DOOR}/command").text and "하나의 답" not in two.get(f"{DOOR}/command").text
+    assert "하나의 루틴" in one.get(f"{DOOR}/routines").text and "하나의 루틴" not in two.get(f"{DOOR}/routines").text
+
+
+@pc_only
+def test_열쇠를_새로_만들면_옛_주소는_바로_막힌다(aside_pc):
+    from routine_hub import mount
+    boss, enter, w, _ = aside_pc
+    assert "PC 문 열쇠 새로 만들기" in boss.get(f"{BOSS}/settings").text
+    assert "ok=" in _post(boss, BOSS, "door_new", _back="settings").headers["location"]
+    assert w.get("state").status_code == 404 and boss.get(f"/hook/{PC_DOOR}/queue").status_code == 404
+    fresh = mount.owner_door()
+    assert fresh != PC_DOOR and Worker(boss, fresh).get("state").status_code == 200
+    assert f"/hook/{fresh}/api/manifest" in boss.get(f"{BOSS}/connect").text
+    guest, guest_id = enter("손님", role="admin")
+    guest.get(f"{DOOR}/home")
+    old = mount.door_for(guest_id)
+    assert Worker(boss, old).get("state").status_code == 200
+    _post(guest, DOOR, "door_new")
+    assert Worker(boss, old).get("state").status_code == 404 and Worker(boss, mount.door_for(guest_id)).get("state").status_code == 200
+    assert Worker(boss, fresh).get("state").status_code == 200                   # 남의 열쇠는 그대로
+
+
+@pc_only
+def test_한_열쇠는_1분에_60번까지만_받는다(aside_pc):
+    from routine_hub import mount
+    boss, _, w, _ = aside_pc
+    mount._hits.clear()
+    codes = [w.get("state").status_code for _ in range(62)]
+    assert codes[:60] == [200] * 60 and codes[60:] == [429, 429]
+    assert "wait" in w.get("state").json()["hint"]
+    mount._hits.clear()

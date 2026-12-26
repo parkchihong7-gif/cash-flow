@@ -35,7 +35,8 @@ NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Ro
 
 #: 고객도 할 수 있는 동작. 나머지는 사장님·운영자만.
 CLIENT_ACTIONS = {"command", "fav_delete", "page_forget", "routine_new", "routine_toggle", "routine_run",
-                  "routine_delete", "decide", "published", "onboard_done"}
+                  "routine_delete", "decide", "published", "onboard_done",
+                  "aside_answer", "aside_undo", "routine_restore", "door_new"}
 OWNER_ACTIONS = {"telegram", "tick"}
 
 
@@ -231,6 +232,27 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
     if action == "published":
         store.mark_published(_id(form))
         return "saved=«올렸어요» 로 표시했습니다"
+    if action == "aside_answer":
+        store.answer_job(_id(form), str(form.get("answer") or form.get("pick") or ""))
+        return "saved=답을 보냈어요. Aside 가 이어서 합니다"
+    if action == "aside_undo":
+        return f"saved=되돌렸습니다 — {store.undo_change(_id(form))}"
+    if action == "routine_restore":
+        return f"saved=«{store.restore_routine(_id(form))}» 을 되살렸습니다"
+    if action == "door_new":
+        from . import mount
+        mount.new_door(store)
+        return ("saved=열쇠를 새로 만들었습니다. 지금까지의 주소는 더 열리지 않습니다 — "
+                "새 문구를 복사해 Aside 의 문 지기 루틴에 다시 붙여 넣어 주세요")
+    if action == "aside_interval":
+        minutes = str(form.get("minutes") or "")
+        if minutes not in views.ASIDE_EVERY:
+            raise StoreError("1·2·5·10·30분 중에서 골라 주세요")
+        store.set_setting("aside_interval", minutes)
+        return f"saved=Aside 가 {minutes}분마다 오는 것으로 맞췄습니다. Aside 의 문 지기 루틴도 {minutes}분마다로 맞춰 주세요"
+    if action == "gap_done":
+        store.close_gap(_id(form))
+        return "saved=«처리됨» 으로 표시했습니다"
     if action == "onboard_done":
         store.set_setting("onboard_done", "1")
         return "saved=안내를 닫았습니다"
@@ -387,7 +409,7 @@ def register(app) -> None:
                 ctx.doors = {"hook": f"{root}/hook/{mine}/queue" if mine and root else ""}
         elif who.role == OWNER and not who.preview:
             from . import mount
-            mcp, hook = mount.tokens()
+            mcp, hook = mount.tokens()[0], mount.owner_door()
             ctx.doors = {"mcp": f"{root}/mcp/{mcp}" if mcp and root else "",
                          "hook": f"{root}/hook/{hook}/queue" if hook and root else ""}
             ctx.keys_url = f"/apps/{PROGRAM}/admin/t/keys?stay=1"
@@ -402,6 +424,10 @@ def register(app) -> None:
             return RedirectResponse(f"{base}/home", status_code=303)
         ctx = context(who, base, is_door, ok, err, root, warn, q)
         return HTMLResponse(views.layout(ctx, name, views.PAGES[name](ctx)), headers=NO_STORE)
+
+    def live(who: Who, base: str, is_door: bool) -> Response:
+        """명령 화면이 5초마다 받아 가는 조각 — 내 PC 에 맡긴 일이 어디까지 갔는지."""
+        return HTMLResponse(views.live(context(who, base, is_door)), headers=NO_STORE)
 
     def do(who: Who, base: str, action: str, form: dict) -> Response:
         store = space.open_store(who)
@@ -451,6 +477,10 @@ def register(app) -> None:
         form = dict(await request.form())
         return await run_in_threadpool(do, owner(request), OWNER_BASE, action, form)
 
+    @app.get(OWNER_BASE + "/part/live", include_in_schema=False)
+    def owner_live(request: Request):
+        return live(owner(request), OWNER_BASE, False)
+
     @app.get(OWNER_BASE + "/{name}", include_in_schema=False)
     def owner_page(request: Request, name: str, ok: str = "", err: str = "", warn: str = ""):
         return page(owner(request), OWNER_BASE, False, name, ok, err, root_of(request), warn, asked(request))
@@ -476,6 +506,14 @@ def register(app) -> None:
             return to_door()
         form = dict(await request.form())
         return await run_in_threadpool(do, who, DOOR_BASE, action, form)
+
+    @app.get(DOOR_BASE + "/part/live", include_in_schema=False)
+    def door_live(request: Request):
+        try:
+            who = door(request)
+        except Denied:
+            return Response(status_code=404)
+        return live(who, DOOR_BASE, True)
 
     @app.get(DOOR_BASE + "/{name}", include_in_schema=False)
     def door_page(request: Request, name: str, ok: str = "", err: str = "", warn: str = ""):

@@ -100,7 +100,7 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
                 store.count_call(name)
             job = store.add_pc_job(text.splitlines()[0][:120], f"{system_prompt(provider, task)}\n\n{text[:20000]}",
                                    task=task, provider=name, **(link or {}))
-            return {"status": "pc", "provider": name, "result": "",
+            return {"status": "pc", "provider": name, "result": "", "job": job,
                     "note": "; ".join(skipped + [f"{name}: PC 할 일 {job}번으로 남김"]),
                     "tokens_in": 0, "tokens_out": 0, "cost": 0}
         full = store.blocked_by_limit(provider)
@@ -137,7 +137,7 @@ def _marked(store: Store, text: str) -> str:
 
 def run_command(store: Store, text: str, task: str, chosen: str = "", *, source: str = "화면",
                 transport=None, outputs: Path | None = None, fetcher=None, search: bool = False,
-                title: str = "", pages: str = "") -> dict:
+                title: str = "", pages: str = "", priority: str = "now") -> dict:
     """명령 한 줄. 돌리고 결과를 돌려준다: {status, provider, message, run_id}.
 
     글에 주소가 있으면 **먼저 읽어서** 함께 넘긴다(5개까지). `pages` 를 주면 이미 읽은 것으로 본다.
@@ -157,13 +157,16 @@ def run_command(store: Store, text: str, task: str, chosen: str = "", *, source:
             run_id = store.add_run(title, source=source, status="failed", note=str(exc),
                                    seconds=time.monotonic() - started)
             return {"status": "failed", "provider": "", "run_id": run_id, "message": str(exc)}
-    got = _attempt(store, text + pages, task, chosen, transport=transport, outputs=outputs, search=search)
+    got = _attempt(store, text + pages, task, chosen, transport=transport, outputs=outputs, search=search,
+                   link={"kind": "command", "priority": priority, "origin": text})
     text = title
     seconds = time.monotonic() - started
     name, note = got["provider"], got["note"]
     if got["status"] == "pc":
         run_id = store.add_run(text, source=source, provider=name, status="pc", note=note)
-        return {"status": "pc", "provider": name, "run_id": run_id,
+        if got.get("job"):
+            store.touch_job(got["job"], run_id=run_id)        # 결과가 오면 이 기록 줄이 «성공» 으로 바뀐다
+        return {"status": "pc", "provider": name, "run_id": run_id, "job": got.get("job"),
                 "message": (f"{name} 에게 맡겼어요. 내 PC 의 Aside 가 가져가면 답이 «명령» 화면과 기록에 나옵니다"
                             if not store.server_ai() else f"{name} 은 PC 에서 실행하는 계정이라 «PC 할 일» 로 남겼습니다")}
     if got["status"] == "failed":
@@ -184,7 +187,7 @@ def run_command(store: Store, text: str, task: str, chosen: str = "", *, source:
                        + (f" · 건너뛴 곳: {note}" if note else "")}
 
 
-def pc_done(store: Store, job_id: int, result: str = "", *, ok: bool = True) -> dict:
+def pc_done(store: Store, job_id: int, result: str = "", *, ok: bool = True, review: bool = False) -> dict:
     """PC 쪽(Aside·확장 프로그램)이 할 일을 끝내고 돌려준 결과를 받는다.
 
     글·그림·영상이면 **승인함으로** 들어간다. PC 에서 만들었어도 사람 확인은 건너뛰지 않는다.
@@ -195,15 +198,22 @@ def pc_done(store: Store, job_id: int, result: str = "", *, ok: bool = True) -> 
     job = store.finish_pc_job(job_id, ok=ok, result=result)
     if job.get("run_id") and job.get("routine_id"):   # 루틴의 한 단계 — 그 실행을 이어 간다
         return _resume(store, job, result, ok)
+    mine = job.get("run_id") if not job.get("routine_id") else None      # 화면에서 시킨 명령 — 그 기록 줄을 고친다
     if not ok:
-        store.add_run(job["title"], routine_id=job["routine_id"], source="PC", provider=job["provider"],
-                      status="failed", note=result or "PC 에서 하지 못함")
+        if mine:
+            store.finish_run(mine, status="failed", note=result or "PC 에서 하지 못함")
+        else:
+            store.add_run(job["title"], routine_id=job["routine_id"], source="PC", provider=job["provider"],
+                          status="failed", note=result or "PC 에서 하지 못함")
         notify.send(store, f"⚠ PC 할 일 {job_id}번을 하지 못했습니다 — {result[:200] or '까닭 없음'}")
         return {"status": "failed", "message": f"PC 할 일 {job_id}번을 «못 함» 으로 적었습니다"}
     marked = _marked(store, result)
-    store.add_run(job["title"], routine_id=job["routine_id"], source="PC", provider=job["provider"],
-                  status="ok", result=marked)
-    if job["task"] in ALWAYS_REVIEW:
+    if mine:
+        store.finish_run(mine, status="ok", result=marked, note="내 PC 의 Aside 가 함")
+    else:
+        store.add_run(job["title"], routine_id=job["routine_id"], source="PC", provider=job["provider"],
+                      status="ok", result=marked)
+    if job["task"] in ALWAYS_REVIEW or review:
         store.add_approval(job["title"][:60], marked, routine_id=job["routine_id"], provider=job["provider"],
                            task=job["task"])
         notify.send(store, f"✅ PC 할 일 {job_id}번이 끝나 승인함에 들어왔습니다 — {job['title'][:80]}")
@@ -343,11 +353,9 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
     if store.is_running(routine_id):
         return {"status": "skipped", "run_id": None, "message": f"«{routine['name']}» 은 이미 도는 중입니다"}
     if store.waiting_on_pc(routine_id):               # PC 가 꺼져 있는 동안 같은 일이 쌓이지 않게
-        if source == "예약":
-            store.add_run(routine["name"], routine_id=routine_id, source=source, status="missed",
-                          note="내 PC 가 앞의 일을 아직 가져가지 않아 건너뜀")
+        # «놓침» 이 아니다 — 앞의 일이 대기열에서 기다리고 있다. 같은 일을 또 쌓지 않고 그 하나만 둔다.
         return {"status": "skipped", "run_id": None,
-                "message": f"«{routine['name']}» — 내 PC 가 앞의 일을 아직 가져가지 않아 이번은 건너뜁니다"}
+                "message": f"«{routine['name']}» — 내 PC 를 기다리는 일이 이미 있어 그것 하나만 둡니다"}
     run_id = store.add_run(routine["name"], routine_id=routine_id, source=source, status="running")
     return _advance(store, routine, run_id, 1, [], source=source, transport=transport, outputs=outputs,
                     fetcher=fetcher)
@@ -699,15 +707,33 @@ def connect_pc(store: Store, brand_key: str) -> dict:
     return {"name": store.provider(pid)["name"]}
 
 
-def pc_state(store: Store) -> tuple[str, str]:
-    """내 PC(Aside)가 마지막으로 일을 가져간 때로 연결을 가린다. (색, 글)"""
+def pc_gap(store: Store) -> tuple[float | None, int]:
+    """(내 PC 가 마지막으로 다녀간 지 몇 분, 다녀가는 간격 분). 한 번도 안 왔으면 None."""
     from . import schedule
-    seen = store.settings()["pc_seen"]
+    tags = store.settings()
     try:
-        gap = (schedule.now() - schedule.datetime.strptime(seen, "%Y-%m-%d %H:%M")).total_seconds() / 60
+        every = max(1, int(tags["aside_told"] or tags["aside_interval"] or 5))
     except ValueError:
+        every = 5
+    try:
+        gap = (schedule.now() - schedule.datetime.strptime(tags["pc_seen"], "%Y-%m-%d %H:%M")).total_seconds() / 60
+    except ValueError:
+        return None, every
+    return max(0.0, gap), every
+
+
+def pc_state(store: Store) -> tuple[str, str]:
+    """내 PC(Aside)가 마지막으로 일을 가져간 때로 연결을 가린다. (색, 글)
+
+    다녀가는 간격의 3배가 지나도 안 오면 «늦음» 이다 — 간격은 Aside 가 알려 온 값, 없으면 설정의 권장값.
+    """
+    gap, every = pc_gap(store)
+    if gap is None:
         return "warn", "대기 중 — 내 PC 가 아직 일을 가져간 적이 없어요"
-    if gap <= 24 * 60:
-        ago = "방금" if gap < 2 else f"{gap:.0f}분 전에" if gap < 90 else f"{gap / 60:.0f}시간 전에"
-        return "ok", f"연결됨 — 내 PC 가 {ago} 일을 가져갔어요"
-    return "bad", f"최근 없음 — 내 PC 가 마지막으로 일을 가져간 때 {seen[5:]}"
+    if gap > 24 * 60:
+        return "bad", f"최근 없음 — 내 PC 가 마지막으로 일을 가져간 때 {store.settings()['pc_seen'][5:]}"
+    if gap > every * 3 + 1:
+        late = f"{gap:.0f}분째" if gap < 90 else f"{gap / 60:.0f}시간째"
+        return "bad", f"Aside 가 {late} 안 옵니다 — PC 와 Aside 를 확인하세요"
+    ago = "방금" if gap < 2 else f"{gap:.0f}분 전에"
+    return "ok", f"연결됨 — 내 PC 가 {ago} 일을 가져갔어요"

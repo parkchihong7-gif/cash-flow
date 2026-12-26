@@ -15,14 +15,17 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import json
 import os
 import re
+import time
+from collections import deque
 
 from fastapi import Request                      # 이 모듈은 통합 대시보드만 부른다(그쪽에 fastapi 가 있다)
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
-from . import door, hook, keep, space
+from . import aside, door, hook, keep, space
 from .store import Store, StoreError
 
 OPEN_PREFIXES = ("/mcp", "/hook/")
@@ -49,16 +52,61 @@ def door_for(key_id: int) -> str:
     pc = tokens()[1]
     if not pc or not key_id:
         return ""
-    made = hmac.new(pc.encode(), f"routine-hub pc door {int(key_id)}".encode(), hashlib.sha256).hexdigest()[:40]
-    return f"w{int(key_id)}-{made}"
+    store = space.store_by_key(int(key_id))
+    return _made(pc, int(key_id), _gen(store) if store else 0)
+
+
+def _gen(store: Store) -> int:
+    try:
+        return int(store.settings()["door_gen"] or 0)
+    except ValueError:
+        return 0
+
+
+def _made(pc: str, key_id: int, gen: int) -> str:
+    made = hmac.new(pc.encode(), f"routine-hub pc door {key_id} {gen}".encode(), hashlib.sha256).hexdigest()[:40]
+    return f"w{key_id}-{made}"
+
+
+def owner_door() -> str:
+    """사장님 작업 공간의 PC 문 열쇠. 한 번도 새로 만들지 않았으면 서버의 열쇠 그대로, 새로 만들었으면 만들어 낸 것."""
+    pc = tokens()[1]
+    if not pc:
+        return ""
+    gen = _gen(Store())
+    return _made(pc, 0, gen) if gen else pc
+
+
+def new_door(store: Store) -> None:
+    """열쇠를 새로 만든다 — 지금까지의 주소는 그 순간부터 열리지 않는다."""
+    store.set_setting("door_gen", str(_gen(store) + 1))
+
+
+_hits: dict[str, deque] = {}
+
+
+def too_fast(key: str, now: float | None = None) -> bool:
+    """열쇠 하나가 1분에 60번을 넘었는가."""
+    now = time.monotonic() if now is None else now
+    seen = _hits.setdefault(hashlib.sha256(key.encode()).hexdigest()[:16], deque())
+    while seen and now - seen[0] > 60:
+        seen.popleft()
+    if len(seen) >= aside.RATE_PER_MINUTE:
+        return True
+    seen.append(now)
+    if len(_hits) > 2000:
+        _hits.clear()
+    return False
 
 
 def store_for(key: str) -> Store | None:
     """PC 문 열쇠 → 그 열쇠가 여는 장부. 맞는 것이 없으면 None(문이 없는 것처럼 답한다)."""
-    if _same(key, tokens()[1]):
-        return Store()
     found = re.fullmatch(r"w(\d{1,9})-[0-9a-f]{40}", key or "")
-    if not found or not _same(key, door_for(int(found.group(1)))):
+    if not found:
+        return Store() if _same(key, owner_door()) else None
+    if int(found.group(1)) == 0:
+        return Store() if _same(key, owner_door()) else None
+    if not _same(key, door_for(int(found.group(1)))):
         return None
     return space.store_by_key(int(found.group(1)))
 
@@ -112,6 +160,31 @@ def mount(app) -> None:
         if raw is None:
             return reply(413)
         return await run_in_threadpool(mcp_answer, raw)
+
+    def api_do(store: Store, method: str, rest: str, raw: bytes, kind: str, query: dict) -> Response:
+        try:
+            data = hook.read_body(raw, kind) if raw else {}
+        except StoreError as exc:
+            return reply(400, json.dumps({"error": str(exc), "hint": "본문은 JSON {…} 으로 보내세요"}, ensure_ascii=False))
+        status, body = aside.handle(store, method, rest, data, query)
+        if method != "GET" or rest.startswith(("jobs", "wait")):
+            _saved(store)
+        return reply(status, json.dumps(body, ensure_ascii=False))
+
+    @app.api_route("/hook/{key}/api/{rest:path}", methods=["GET", "POST", "PATCH", "DELETE"], include_in_schema=False)
+    async def aside_api(key: str, rest: str, request: Request):
+        store = store_for(key)
+        if store is None:
+            return reply(404)                                  # 열쇠가 틀리면 문이 없는 것처럼
+        if too_fast(key):
+            return reply(429, json.dumps({"error": "요청이 너무 잦습니다(1분에 60번까지)",
+                                          "hint": "일이 없을 때는 api/wait?timeout=25 로 기다리세요"}, ensure_ascii=False))
+        raw = await body_of(request)
+        if raw is None:
+            return reply(413)
+        return await run_in_threadpool(api_do, store, request.method, rest, raw,
+                                       request.headers.get("content-type", "application/json") or "application/json",
+                                       dict(request.query_params))
 
     @app.get("/hook/{key}/{what}", include_in_schema=False)
     def hook_get(key: str, what: str):

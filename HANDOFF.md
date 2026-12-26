@@ -105,7 +105,14 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   루틴은 단계마다 쪽지(`pc_jobs.run_id/step/so_far`), 결과가 오면 `runner._resume` → `_advance` 로 이어 돈다.
   작업 공간마다 PC 문이 따로(`mount.door_for` — 서버 PC 문 열쇠에서 만들어 냄, 장부에 안 적음), 고객은 홈의 «내 PC 연결».
   연결 화면은 `views.pc_connect`, 명령의 «기다리는 일» 은 `views.waiting_card`(20초마다 새로 고침). 시험 185개.
-  **Aside 가 정해 줄 것(아직 못 받음)**: 되풀이 간격, 한 번에 몇 개(지금 문구는 3개), 그림 결과 넘기는 법(지금은 글만).
+  **개편 3 — Aside 를 서브 루틴 관리자로(2026-12-26, v3.1)**: Aside 전용 JSON 문 `routine_hub/aside.py`
+  (`/hook/<열쇠>/api/…`, 설명서는 `api/manifest` 가 스스로 내줌 — `ENDPOINTS` 표가 기준). 일은 15분 임대(`store.claim_jobs`),
+  종류 `command`(화면 원문, 급함)/`routine_run`/`task`, 보고 `progress·done·failed·needs_input`. 되묻기는 `pc_jobs.status='asking'`
+  → 화면 `views.ask_cards` → `store.answer_job`(문맥 붙은 새 일). 루틴 CRUD 는 `owner`(사장님/Aside)·`rules_ref/text`·휴지통(`deleted`, 7일),
+  바꾼 것은 `changes` 표 → 기록 화면 [되돌리기]. «부족한 점» 은 `gaps` 표 → 설정 고급. 명령 화면 상태는 `/part/live` 조각을 5초마다 받음.
+  열쇠 새로 만들기는 `door_gen`(`mount.new_door`), 분당 60 한도는 `mount.too_fast`(메모리). 예약 때 앞 일이 기다리면 «놓침» 이 아니라 그 하나만 둠.
+  **다음 세션**: Aside 가 `api/gaps` 에 올린 것을 설정 → 고급에서 보고 이 저장소를 고친다. 그림은 https 주소로만 받는다(파일 올리기 없음).
+  시험 201개(가짜 Aside 일꾼 `Worker`).
   다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
   깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.
