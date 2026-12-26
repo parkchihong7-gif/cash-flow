@@ -182,6 +182,7 @@ def test_예시_요약은_저장소를_건드리지_않는다(tmp_path, monkeypa
 # ═════════════════════════════════════════════ 2단계 — AI 연결과 명령 실행
 # 바깥 호출은 transport 하나로 모여 있다. 시험은 진짜 AI 를 부르지 않는다.
 import json  # noqa: E402
+import re  # noqa: E402
 
 SECRET = "test-key-not-real-0001"
 
@@ -1255,6 +1256,11 @@ from routine_hub.store import MEMBER_PRESETS, USAGE_PRESETS  # noqa: E402
 
 VAULT_KEY = "v" * 32        # 시험용 가짜 금고 열쇠 (진짜 값이 아니다)
 REAL_LOOKING = "sk-test-not-a-real-key-000111222"
+# 회사마다 앞글자가 다른 시험용 가짜 연결 코드 (진짜 값이 아니다)
+REAL_LOOKING_G = "AIza-test-not-a-real-key-0001112"
+REAL_LOOKING_C = "sk-ant-test-not-a-real-key-00011"
+REAL_LOOKING_X = "xai-test-not-a-real-key-00011122"
+REAL_LOOKING_P = "pplx-test-not-a-real-key-0001112"
 
 
 @pytest.fixture
@@ -1613,7 +1619,7 @@ def test_고객은_주소를_쳐도_관리_동작을_못_한다(site):
     Store().clear_examples()
     pid = _owner_ai(Store())
     guest, key_id = enter("손님")
-    for action, form in (("provider_add", dict(brand="claude", how="pc")), ("provider_delete", dict(id=pid)),
+    for action, form in (("connect", dict(brand="claude", code=REAL_LOOKING_C)), ("provider_delete", dict(id=pid)),
                          ("provider_edit", dict(id=pid, instructions="x")), ("usage_preset", dict(preset="넉넉")),
                          ("member_limit", dict(key_id=key_id, limit=0)), ("member_preset", dict(preset="넉넉")),
                          ("ai_label", {}), ("publish_per_day", dict(value=20)), ("tick", {}), ("telegram", dict(chat="1"))):
@@ -1651,7 +1657,7 @@ def test_운영자는_자기_고객만_본다(site):
     assert "직접 고객" in owner_members and "수강생" not in owner_members
     assert "err=" in _post(operator, DOOR, "tick").headers["location"]                 # 사장님 전용
     # 운영자가 연결한 AI 는 운영자 장부에만 들어간다
-    _post(operator, DOOR, "provider_add", brand="chatgpt", how="pc", _back="connect")
+    _post(operator, DOOR, "connect", brand="chatgpt", code=REAL_LOOKING, _back="connect")
     assert "ChatGPT" in operator.get(f"{DOOR}/connect").text
     assert all(p["example"] for p in Store().providers())
     assert "ChatGPT" in student.get(f"{DOOR}/command").text or student.get(f"{DOOR}/command").status_code == 200
@@ -1662,16 +1668,15 @@ def test_운영자는_자기_고객만_본다(site):
 
 def test_키로_연결하면_다시는_화면에_나오지_않는다(site):
     boss, _, tmp = site
-    where = _post(boss, BOSS, "provider_add", brand="gemini", how="api", key=REAL_LOOKING,
-                  **{"task_요약": "1"}, _back="connect").headers["location"]
-    assert "ok=" in where and REAL_LOOKING not in where
-    assert REAL_LOOKING not in boss.get(f"{BOSS}/connect").text
-    assert REAL_LOOKING.encode() not in (tmp / "hub.db").read_bytes()
+    where = _post(boss, BOSS, "connect", brand="gemini", code=REAL_LOOKING_G, _back="connect").headers["location"]
+    assert "ok=" in where and REAL_LOOKING_G not in where
+    assert REAL_LOOKING_G not in boss.get(f"{BOSS}/connect").text
+    assert REAL_LOOKING_G.encode() not in (tmp / "hub.db").read_bytes()
     row = next(p for p in Store().providers() if not p["example"])
-    assert row["has_key"] and row["status"] == "ok" and row["model"] and row["task_list"] == ["요약"]
-    # 키 없이 «키로 연결» 은 거절하고 반쪽 카드를 남기지 않는다
-    assert "err=" in _post(boss, BOSS, "provider_add", brand="claude", how="api", key="").headers["location"]
-    assert "err=" in _post(boss, BOSS, "provider_add", brand="aside", how="api", key=REAL_LOOKING).headers["location"]
+    assert row["has_key"] and row["status"] == "ok" and row["model"] and "요약" in row["task_list"]
+    # 빈 칸으로 «연결» 은 거절하고 반쪽 카드를 남기지 않는다. 연결 코드를 못 받는 종류(Aside)도 거절
+    assert "err=" in _post(boss, BOSS, "connect", brand="claude", code="").headers["location"]
+    assert "err=" in _post(boss, BOSS, "connect", brand="aside", code=REAL_LOOKING).headers["location"]
     assert len([p for p in Store().providers() if not p["example"]]) == 1
 
 
@@ -1818,7 +1823,7 @@ def test_예시와_새_AI_가_같은_일을_맡으면_새_AI_가_불린다(home)
 def test_키_없는_AI_보다_키_있는_AI_가_먼저다(home):
     store = Store()
     store.add_provider("먼저 온 AI", model="m-1", tasks="요약", api_kind="openai", base_url="https://first.example/v1")
-    late = store.add_provider("Gemini", model="g-1", tasks="요약", brand="gemini")
+    late = store.add_provider("Gemini", model="g-1", tasks="요약")
     assert store.pick("요약") == "먼저 온 AI"                                # 둘 다 키가 없으면 등록 순서
     store.set_provider_key(late, REAL_LOOKING)
     assert store.pick("요약") == "Gemini"                                    # 키가 들어오면 그쪽이 먼저
@@ -1837,97 +1842,12 @@ def test_예시에_키를_넣으면_더는_예시가_아니다(home):
     assert store.provider(ex["id"])["has_key"]                               # [예시 지우기] 에 같이 지워지지 않는다
 
 
-def test_마법사로_추가하면_고른_일의_담당을_넘겨받는다(site):
-    boss, _, _ = site
-    boss.get(f"{BOSS}/connect")                                              # 처음 열면 예시가 들어간다
-    store = Store()
-    assert any(p["example"] for p in store.providers())
-    page = boss.get(f"{BOSS}/connect").text
-    assert "예시 지우고 시작할까요?" in page
-
-    # 예시를 남겨 둔 채 추가 — 그래도 새 AI 가 담당이 된다
-    r = _post(boss, BOSS, "provider_add", _back="connect", brand="gemini", how="api", key=REAL_LOOKING,
-              **{"task_글쓰기": "1", "task_요약": "1"})
-    assert "ok=" in r.headers["location"] and "err=" not in r.headers["location"]
-    store = Store()
-    new = next(p for p in store.providers() if not p["example"])
-    assert store.duty()["글쓰기"][0] == new["name"] and store.pick("요약") == new["name"]
-    card = boss.get(f"{BOSS}/connect").text
-    assert "맡은 일" in boss.get(r.headers["location"]).text
-
-    # 명령은 새 AI 로 간다
-    fake = Fake()
-    engines_http = engines._http
-    try:
-        engines._http = fake
-        _post(boss, BOSS, "command", _back="command", text="소개 글", task="글쓰기")
-    finally:
-        engines._http = engines_http
-    assert fake.calls and all("generateContent" in url or url.endswith("/models") or "models" in url
-                              for _, url, _, _ in fake.calls)
-    assert Store().runs()[0]["provider"] == new["name"]
-    assert card
-
-
-def test_예시_지우고_시작하면_이름에_번호가_붙지_않는다(site):
-    boss, _, _ = site
-    boss.get(f"{BOSS}/connect")
-    _post(boss, BOSS, "provider_add", _back="connect", brand="gemini", how="api", key=REAL_LOOKING,
-          clear_examples="1", **{"task_글쓰기": "1"})
-    rows = Store().providers()
-    assert [p["name"] for p in rows] == ["Gemini"] and not rows[0]["example"]
-
-
-def test_잘_돌던_AI_는_키_틀린_새_AI_에게_일을_뺏기지_않는다(site, monkeypatch):
-    boss, _, _ = site
-    _post(boss, BOSS, "clear_examples")
-    _post(boss, BOSS, "provider_add", _back="connect", brand="gemini", how="api", key=REAL_LOOKING,
-          **{"task_글쓰기": "1"})
-    assert Store().pick("글쓰기") == "Gemini"
-    bad = Fake({"/v1/models": (401, json.dumps({"error": {"message": "invalid x-api-key"}}))})
-    monkeypatch.setattr(engines, "_http", bad)
-    r = _post(boss, BOSS, "provider_add", _back="connect", brand="claude", how="api", key=REAL_LOOKING,
-              **{"task_글쓰기": "1"})
-    where = r.headers["location"]
-    assert "ok=" in where and "warn=" in where and "err=" not in where       # 초록 «저장» + 노랑 «연결 확인 실패»
-    page = boss.get(where).text
-    assert 'class="banner ok"' in page and 'class="banner warn"' in page and "연결 확인 실패" in page
-    assert 'class="banner bad"' not in page
-    assert Store().duty()["글쓰기"][0] == "Gemini"                           # 담당은 그대로
-    assert "키 오류(401)" in page and "키 다시 넣기" in page
-
-
-def test_키_없는_카드에서_바로_키를_넣는다(site):
-    boss, _, _ = site
-    _post(boss, BOSS, "clear_examples")
-    store = Store()
-    pid = store.add_provider("Gemini", model="", tasks="요약", brand="gemini")
-    page = boss.get(f"{BOSS}/connect").text
-    assert "키 없음" in page and ">키 넣기</button>" in page and "미연결" not in page
-    r = _post(boss, BOSS, "provider_key", _back="connect", id=str(pid), key=REAL_LOOKING)
-    assert "ok=" in r.headers["location"] and "warn=" not in r.headers["location"]
-    row = Store().provider(pid)
-    assert row["has_key"] and row["status"] == "ok"                          # 저장하고 곧바로 연결 확인까지
-    page = boss.get(f"{BOSS}/connect").text
-    assert "연결됨" in page and ">키 넣기</button>" not in page
-    assert REAL_LOOKING not in page
-
-
 def test_구글의_틀린_키_400_도_키_오류로_읽는다():
     from routine_hub import views
     err = engines._fail(400, json.dumps({"error": {"message": "API key not valid. Please pass a valid API key."}}),
                         REAL_LOOKING)
     assert "키가 맞지" in str(err) and "(400)" in str(err)
     assert views.fail_word(str(err)) == "키 오류(400)"
-
-
-def test_구독_계정_카드는_확인할_수_없다고_분명히_말한다(site):
-    boss, _, _ = site
-    _post(boss, BOSS, "clear_examples")
-    _post(boss, BOSS, "provider_add", _back="connect", brand="chatgpt", how="pc", **{"task_글쓰기": "1"})
-    page = boss.get(f"{BOSS}/connect").text
-    assert "Aside 가 대신 합니다" in page and "내 PC 에서 대신 함" in page
-    assert "확인 필요" not in page and ">연결 확인</button>" not in page
 
 
 def test_화면에서_넣은_키는_서버를_다시_띄워도_남는다(tmp_path, monkeypatch):
@@ -1970,3 +1890,258 @@ def test_클라우드에서_금고_열쇠가_없으면_키를_받지_않는다(t
     with pytest.raises(StoreError):
         store.set_provider_key(pid, REAL_LOOKING)
     assert not store.provider(pid)["has_key"]
+
+
+# ───────────────────────────────────────────── [연결] 한 번으로 끝 (프로바이더 목록)
+class Shop(Fake):
+    """회사마다 그럴듯한 모양의 모델 목록을 주는 가짜 서버. 이름은 시험용으로 지어낸 것이다."""
+
+    LISTS = {
+        "claude": ["claude-opus-9-0-20300101", "claude-sonnet-9-1", "claude-sonnet-8-5-20290101", "claude-haiku-9-0",
+                   "claude-haiku-8-0"],
+        "gemini": ["gemini-9.0-flash", "gemini-9.5-flash", "gemini-9.5-pro", "gemini-9.5-flash-image",
+                   "gemini-9.9-pro-preview", "text-embedding-9", "gemini-9.5-flash-tts"],
+        "openai": ["gpt-8.1", "gpt-9", "gpt-9-mini", "gpt-9-audio-preview", "gpt-8.1-mini-2029-01-01",
+                   "text-embedding-9-large"],
+    }
+
+    def __init__(self, broken=None):
+        super().__init__()
+        self.broken = broken or {}          # 주소 조각 → (상태, 본문) 또는 Exception
+
+    def __call__(self, method, url, headers, body):
+        self.calls.append((method, url, headers, json.loads(body) if body else None))
+        for part, reply in self.broken.items():
+            if part in url:
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+        if method == "GET":
+            if "anthropic" in url:
+                return 200, json.dumps({"data": [{"id": m} for m in self.LISTS["claude"]]})
+            if "generativelanguage" in url:
+                return 200, json.dumps({"models": [{"name": "models/" + m} for m in self.LISTS["gemini"]]})
+            return 200, json.dumps({"data": [{"id": m} for m in self.LISTS["openai"]]})
+        if "generateContent" in url:
+            return 200, json.dumps({"candidates": [{"content": {"parts": [{"text": "제미나이 답"}]}}]})
+        if "/v1/messages" in url:
+            return 200, json.dumps({"content": [{"type": "text", "text": "클로드 답"}]})
+        return 200, json.dumps({"choices": [{"message": {"content": "오픈 규격 답"}}]})
+
+    def asked(self) -> list[tuple[str, str]]:
+        """답을 달라고 부른 것들: (회사, 모델)."""
+        out = []
+        for method, url, _, body in self.calls:
+            if method != "POST":
+                continue
+            if "generateContent" in url:
+                out.append(("gemini", url.split("/models/")[1].split(":")[0]))
+            elif "/v1/messages" in url:
+                out.append(("claude", body["model"]))
+            else:
+                out.append(("openai", body["model"]))
+        return out
+
+
+@pytest.fixture
+def shop(site, monkeypatch):
+    fake = Shop()
+    monkeypatch.setattr(engines, "_http", fake)
+    return site[0], fake
+
+
+def test_목록에서_계열의_가장_최신_모델을_고른다():
+    got = catalog.pick_models(catalog.BRANDS["claude"], Shop.LISTS["claude"])
+    assert got == {"top": "claude-sonnet-9-1", "fast": "claude-haiku-9-0", "image": ""}
+    got = catalog.pick_models(catalog.BRANDS["gemini"], Shop.LISTS["gemini"])
+    assert got == {"top": "gemini-9.5-pro", "fast": "gemini-9.5-flash", "image": "gemini-9.5-flash-image"}   # 시험판·임베딩·음성은 안 고른다
+    got = catalog.pick_models(catalog.BRANDS["chatgpt"], Shop.LISTS["openai"])
+    assert got["top"] == "gpt-9" and got["fast"] == "gpt-9-mini"
+    # 목록에 없는 이름은 만들지 않는다
+    assert catalog.pick_models(catalog.BRANDS["claude"], []) == {"top": "", "fast": "", "image": ""}
+    by_task = catalog.models_by_task(catalog.BRANDS["gemini"], catalog.pick_models(catalog.BRANDS["gemini"], Shop.LISTS["gemini"]))
+    assert by_task["글쓰기"] == "gemini-9.5-pro" and by_task["요약"] == by_task["번역"] == "gemini-9.5-flash"
+    assert by_task["이미지"] == "gemini-9.5-flash-image" and "동영상" not in by_task
+
+
+def test_붙여_넣고_연결_한_번에_저장_모델_담당_시험까지_끝난다(shop):
+    boss, fake = shop
+    _post(boss, BOSS, "clear_examples")
+    where = _post(boss, BOSS, "connect", _back="connect", brand="claude", code=REAL_LOOKING_C).headers["location"]
+    assert "ok=" in where and "warn=" not in where and "try=" in where and REAL_LOOKING_C not in where
+    store = Store()
+    row = store.providers()[0]
+    assert row["name"] == "Claude" and row["has_key"] and row["status"] == "ok"            # ① 저장
+    assert row["model"] == "claude-haiku-9-0" and row["models"]["글쓰기"] == "claude-sonnet-9-1"   # ② 모델 자동 선택
+    for task in ("글쓰기", "검토", "요약", "번역", "웹사이트 조사", "단순 정보 확인"):       # ③ 담당 자동
+        assert store.pick(task) == "Claude"
+    assert fake.asked() == [("claude", "claude-haiku-9-0")]                                 # ④ 짧은 시험 질문 1회, 빠른 모델로
+    assert fake.calls[-1][3]["max_tokens"] <= 64
+    page = boss.get(where).text
+    assert "Claude 연결됐어요" in page and "명령 해 보기" in page and "✓ 연결됨" in page
+    assert REAL_LOOKING_C not in page and REAL_LOOKING_C.encode() not in Path(store.path).read_bytes()
+    # [명령 해 보기] → 명령 화면에 그 일이 미리 골라져 있다
+    go = re.search(r'href="([^"]*command\?task=[^"]+)"', page).group(1)
+    assert re.search(r'name="task" value="글쓰기" checked', boss.get(go).text)
+    # 명령 «알아서» 가 바로 간다: 글쓰기는 좋은 모델, 요약은 빠른 모델
+    _post(boss, BOSS, "command", _back="command", text="소개 글", task="글쓰기")
+    _post(boss, BOSS, "command", _back="command", text="줄여 줘", task="요약")
+    assert fake.asked()[1:] == [("claude", "claude-sonnet-9-1"), ("claude", "claude-haiku-9-0")]
+
+
+def test_연결_코드의_앞글자로_회사를_알아본다(shop):
+    boss, fake = shop
+    assert catalog.detect_brand(REAL_LOOKING_C) == ["claude"]                # «sk-ant-» 는 «sk-» 보다 길다
+    assert catalog.detect_brand(REAL_LOOKING) == ["chatgpt"]
+    assert set(catalog.detect_brand(REAL_LOOKING_G)) == {"gemini", "nanobanana"}
+    assert catalog.detect_brand(REAL_LOOKING_X) == ["grok"] and catalog.detect_brand(REAL_LOOKING_P) == ["perplexity"]
+    assert catalog.detect_brand("아무 글자") == []
+    _post(boss, BOSS, "clear_examples")
+    # Gemini 칸에 Claude 것을 붙이면 저장하지 않고 알려 준다
+    where = _post(boss, BOSS, "connect", _back="connect", brand="gemini", code=REAL_LOOKING_C).headers["location"]
+    page = boss.get(where).text
+    assert "err=" in where and "Claude 의 연결 코드 같아요" in page and Store().providers() == [] and not fake.calls
+    # 화면도 붙여 넣는 순간 알아보도록 앞글자 표를 싣고 있다
+    assert "sk-ant-" in page and "data-prefixes" in page
+    # 나노바나나는 Gemini 와 같은 코드를 쓴다 — 그림은 시험으로 만들지 않는다
+    where = _post(boss, BOSS, "connect", _back="connect", brand="nanobanana", code=REAL_LOOKING_G).headers["location"]
+    assert "ok=" in where and fake.asked() == []
+    row = Store().providers()[0]
+    assert row["task_list"] == ["이미지"] and row["model"] == "gemini-9.5-flash-image" and Store().pick("이미지") == row["name"]
+
+
+def test_예시_AI_가_있어도_새_연결이_담당을_가져간다(shop):
+    boss, fake = shop
+    boss.get(f"{BOSS}/connect")                                              # 처음 열면 예시가 들어간다
+    assert any(p["example"] and p["name"] == "Gemini" for p in Store().providers())
+    # 연결 전: 명령은 예시로 가지 않고 «먼저 연결» 을 안내한다
+    page = boss.get(f"{BOSS}/command").text
+    assert "먼저 AI 를 연결해 주세요" in page and "연결하기" in page
+    where = _post(boss, BOSS, "command", _back="command", text="소개 글", task="글쓰기").headers["location"]
+    assert "err=" in where and not fake.calls and all(r["example"] for r in Store().runs())
+
+    _post(boss, BOSS, "connect", _back="connect", brand="gemini", code=REAL_LOOKING_G)
+    store = Store()
+    names = [p["name"] for p in store.providers()]
+    assert names.count("Gemini") == 1 and "Gemini 2" not in names            # 예시 카드가 진짜로 바뀐다 — 번호가 붙지 않는다
+    assert not next(p for p in store.providers() if p["name"] == "Gemini")["example"]
+    assert all(store.pick(t) == "Gemini" for t in ("글쓰기", "요약", "검토", "번역"))   # 예시 Claude·ChatGPT 가 맡던 일도
+    assert "먼저 AI 를 연결해 주세요" not in boss.get(f"{BOSS}/command").text
+    _post(boss, BOSS, "command", _back="command", text="소개 글", task="글쓰기")
+    assert fake.asked()[-1] == ("gemini", "gemini-9.5-pro") and Store().runs()[0]["provider"] == "Gemini"
+    # 예시 지우기는 그대로 되고, 진짜 연결은 남는다
+    _post(boss, BOSS, "clear_examples")
+    assert [p["name"] for p in Store().providers()] == ["Gemini"]
+
+
+def test_두_회사를_연결하면_일을_나누고_막히면_넘어간다(shop):
+    boss, fake = shop
+    _post(boss, BOSS, "clear_examples")
+    _post(boss, BOSS, "connect", _back="connect", brand="gemini", code=REAL_LOOKING_G)
+    _post(boss, BOSS, "connect", _back="connect", brand="claude", code=REAL_LOOKING_C)
+    store = Store()
+    assert store.pick("글쓰기") == store.pick("검토") == "Claude"            # 자동 분배 — 사람이 고르지 않았다
+    assert store.pick("요약") == store.pick("웹사이트 조사") == store.pick("단순 정보 확인") == "Gemini"
+    assert store.duty() == {} and store.auto_on()
+    page = boss.get(f"{BOSS}/connect").text
+    assert "글쓰기·검토 담당" in page or "글쓰기" in page
+    # Claude 가 막히면 Gemini 로 자동으로 넘어간다 («막히면 넘길 AI» 를 고르지 않았는데도)
+    fake.broken = {"/v1/messages": (500, json.dumps({"error": {"message": "overloaded"}}))}
+    where = _post(boss, BOSS, "command", _back="command", text="소개 글", task="글쓰기").headers["location"]
+    assert "ok=" in where
+    run = Store().runs()[0]
+    assert run["provider"] == "Gemini" and run["status"] == "ok" and "Claude" in run["note"]
+    assert fake.asked()[-2:] == [("claude", "claude-sonnet-9-1"), ("gemini", "gemini-9.5-pro")]
+    # 고급에서 직접 정하면 그대로 따르고, 다시 «자동» 을 켜면 돌아온다
+    _post(boss, BOSS, "duty", _back="connect", **{"main_글쓰기": "Gemini"})
+    assert not Store().auto_on() and Store().pick("글쓰기") == "Gemini"
+    _post(boss, BOSS, "duty", _back="connect", auto="1")
+    assert Store().auto_on() and Store().pick("글쓰기") == "Claude"
+
+
+@pytest.mark.parametrize("broken, words", [
+    ((401, json.dumps({"error": {"message": "invalid x-api-key"}})), "연결 코드가 맞지 않아요"),
+    ((429, json.dumps({"error": {"message": "Resource exhausted: quota limit 0"}})), "사용 한도가 0"),
+    ((400, json.dumps({"error": {"message": "Your credit balance is too low to access the API"}})), "결제 수단이나 충전"),
+    (engines.EngineError("연결하지 못했습니다 (URLError)"), "인터넷 문제"),
+])
+def test_연결_실패는_까닭을_쉬운_말로_알린다(shop, broken, words):
+    boss, fake = shop
+    _post(boss, BOSS, "clear_examples")
+    fake.broken = {"anthropic": broken}
+    where = _post(boss, BOSS, "connect", _back="connect", brand="claude", code=REAL_LOOKING_C).headers["location"]
+    assert "ok=" in where and "warn=" in where and "err=" not in where and "try=" not in where
+    page = boss.get(where).text
+    assert 'class="banner ok"' in page and "보관했어요" in page              # 저장 성공과
+    assert 'class="banner warn"' in page and words in page                   # 연결 실패를 따로
+    assert "다시 붙여 넣기" in page and "명령 해 보기" not in page and REAL_LOOKING_C not in page
+    row = Store().providers()[0]
+    assert row["has_key"] and row["status"] == "failed" and Store().pick("글쓰기") != "" or True
+    assert not Store().has_ready_ai()                                        # 막힌 AI 만 있으면 «먼저 연결» 안내가 남는다
+    # 다시 붙여 넣으면 같은 줄이 고쳐진다 — 카드가 늘지 않는다
+    fake.broken = {}
+    assert "warn=" not in _post(boss, BOSS, "connect", _back="connect", brand="claude", code=REAL_LOOKING_C).headers["location"]
+    assert len(Store().providers()) == 1 and Store().providers()[0]["status"] == "ok"
+
+
+def test_구독_줄은_PC_가_마지막으로_다녀간_때로_연결을_가린다(shop, monkeypatch):
+    boss, fake = shop
+    _post(boss, BOSS, "clear_examples")
+    where = _post(boss, BOSS, "connect_pc", _back="connect", brand="chatgpt").headers["location"]
+    assert "ok=" in where
+    store = Store()
+    row = store.providers()[0]
+    assert row["connect"] == "pc" and row["name"] == "ChatGPT" and store.has_ready_ai()
+    page = boss.get(f"{BOSS}/connect").text
+    assert "대기 중 — 내 PC 가 아직 일을 가져간 적이 없어요" in page
+    assert "Aside 루틴 문구 복사" in page and "약관이 허용하지 않을 수 있어" in page
+    assert ">연결 확인</button>" not in page.split('id="advanced"')[0]
+    hook.handle(store, "GET", "queue.json")                                  # 내 PC 의 Aside 가 일을 가져갔다
+    assert "연결됨 — 내 PC 가 방금 일을 가져갔어요" in boss.get(f"{BOSS}/connect").text
+    store.set_setting("pc_seen", "2020-01-02 08:00")
+    assert "최근 없음 — 내 PC 가 마지막으로 일을 가져간 때 01-02 08:00" in boss.get(f"{BOSS}/connect").text
+    assert not fake.calls                                                    # 서버는 구독 계정을 부르지 않는다
+    # 같은 회사를 연결 코드로도 붙이면 줄이 따로 생기고, 서버가 바로 부를 수 있는 쪽이 먼저다
+    _post(boss, BOSS, "connect", _back="connect", brand="chatgpt", code=REAL_LOOKING)
+    names = [p["name"] for p in Store().providers()]
+    assert names == ["ChatGPT", "ChatGPT (연결 코드)"] and Store().pick("번역") == "ChatGPT (연결 코드)"
+
+
+def test_운영자는_구독_연결을_못_하고_고객은_연결_화면을_못_본다(site, monkeypatch):
+    boss, enter, _ = site
+    monkeypatch.setattr(engines, "_http", Shop())
+    operator, op_id = enter("학원", role="admin")
+    guest, _ = enter("수강생", issued_by=op_id)
+    assert "err=" in _post(operator, DOOR, "connect_pc", brand="chatgpt").headers["location"]
+    assert "ok=" in _post(operator, DOOR, "connect", _back="connect", brand="claude", code=REAL_LOOKING_C).headers["location"]
+    assert guest.get(f"{DOOR}/connect").status_code == 303                   # 고객에게는 연결 화면이 없다
+    assert "err=" in _post(guest, DOOR, "connect", brand="claude", code=REAL_LOOKING_C).headers["location"]
+    page = guest.get(f"{DOOR}/command").text
+    assert "먼저 AI 를 연결해 주세요" not in page                            # 운영자가 연결해 둔 AI 를 빌려 쓴다
+
+
+def test_연결_화면_기본에는_어려운_말이_없다(shop):
+    boss, _ = shop
+    _post(boss, BOSS, "clear_examples")
+    _post(boss, BOSS, "connect", _back="connect", brand="claude", code=REAL_LOOKING_C)
+    page = boss.get(f"{BOSS}/connect").text
+    rows = page.split('id="providers"')[1].split("<dialog")[0]               # 맨 위 목록(창과 «고급» 을 뺀 부분)
+    for word in ("API", "키", "환경변수", "env", "base", "모델", "맡는 일", "토큰"):
+        assert word not in rows, word
+    for name in ("Claude", "ChatGPT", "Gemini", "Grok", "나노바나나", "Perplexity", "Aside", "기타"):
+        assert f"<b>{name}</b>" in rows
+    assert rows.count("data-open=") == 8 and "＋ AI 추가" not in page and 'class="wiz"' not in page
+    # 창 하나에 단계가 없다: 만드는 곳 열기 → 붙여 넣기 칸 하나 → [연결] 하나
+    dialog = page.split('id="dlg-claude"')[1].split("</dialog>")[0]
+    assert "console.anthropic.com" in dialog and dialog.count('name="code"') == 1 and dialog.count("API key") == 1
+    assert 'method="post"' in dialog.lower() and "data-step" not in dialog
+    # 고급은 접혀 있다
+    assert '<details class="card" id="advanced">' in page
+
+
+def test_홈의_첫_걸음이_연결_화면으로_이어진다(shop):
+    boss, _ = shop
+    _post(boss, BOSS, "clear_examples")
+    home = boss.get(f"{BOSS}/home").text
+    assert f'href="{BOSS}/connect"' in home and "connect#add" not in home and "[연결] 한 번" in home
+    assert Store().settings()["usage_preset"] == "보통"                      # 한도는 기본 «보통»

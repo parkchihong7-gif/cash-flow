@@ -92,6 +92,13 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   상태 «키 없음·키 오류(400)·내 PC 에서 대신 함», 저장 성공(초록)+연결 확인 실패(노랑) 두 줄, 마법사 끝 «예시 지우고 시작».
   키 영속성은 이미 되는 구조(장부 속 암호 → 버킷, `keep.py`)임을 시험으로 확인, 설정→고급에 «장부·키 보관» 상태 줄 추가.
   시험 169개. 접속키 화면 문구는 사장님 허락 받아 17번에서만 고침(`_std_keys.html`).
+  **연결 구조 변경(2026-12-26, 사장님 요청 «Aside 의 프로바이더 연결처럼»)**: 연결 화면 맨 위가 회사 목록(`views.provider_list`),
+  줄마다 [연결] → 작은 창(`<dialog>`) 하나에 붙여 넣기 한 번. `runner.connect()` 가 보관→모델 목록→모델 고르기
+  (`catalog.pick_models`: 계열 낱말의 가장 최신, 일마다 `task_models`)→시험 질문 1회. 담당은 기본 자동(`store.ranked`,
+  `TASK_BEST`, 설정 `duty_auto`; 고급 담당표를 저장하면 수동). 구독은 `connect_pc` + PC 가 다녀간 때(`pc_seen`)로 상태.
+  3단계 마법사·`provider_add`·`provider_key`·`take_duty` 는 지움. 2번 단가표는 조사하지 않기로 함(사장님).
+  **하지 않은 것**: Gemini 를 서비스 계정(Vertex)으로 키 없이 — API 사용 설정·권한 부여가 필요하고 여기서 확인할 수 없어 보류.
+  **미확인**: 진짜 연결 코드로의 호출, 회사별 실제 모델 목록에서의 고르기, Perplexity 의 모델 목록 주소, 만드는 화면 주소 5곳.
   다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
   깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.

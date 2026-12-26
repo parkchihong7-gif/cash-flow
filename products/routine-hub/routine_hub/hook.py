@@ -30,7 +30,7 @@ import html
 import json
 from urllib.parse import parse_qs
 
-from . import runner
+from . import runner, schedule
 from .store import Store, StoreError
 from .tasks import TASK_NAMES
 
@@ -114,6 +114,8 @@ def handle(store: Store, method: str, what: str, data: dict | None = None, *, ba
     """요청 하나 → (상태, 종류, 본문). 열쇠 검사는 부른 쪽(문지기)이 이미 했다."""
     data = data or {}
     try:
+        if method == "GET" and what in ("queue", "queue.json"):
+            store.set_setting("pc_seen", schedule.now().strftime("%Y-%m-%d %H:%M"))    # 내 PC 가 다녀간 때
         if method == "GET" and what == "queue":
             return 200, "text/html; charset=utf-8", _page(store, base)
         if method == "GET" and what == "queue.json":

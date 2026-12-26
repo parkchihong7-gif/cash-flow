@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 
@@ -23,31 +24,62 @@ class Brand:
     tasks: tuple = ()         # 추천하는 일(미리 체크)
     prefer: tuple = ()        # 모델 목록에서 먼저 고를 낱말
     key_help: str = ""        # 키를 어디서 받는지 한 줄
+    maker: str = ""           # 연결 코드를 만들어 주는 곳의 이름
+    key_url: str = ""         # 연결 코드를 만드는 화면
+    prefixes: tuple = ()      # 연결 코드의 앞글자 — 어느 회사 것인지 알아본다
+    top: tuple = ()           # 좋은 모델의 계열 낱말(앞에서부터)
+    fast: tuple = ()          # 빠른 모델의 계열 낱말
+    fast_not: tuple = ()      # 빠른 모델로는 고르지 않을 낱말
+    image: tuple = ()         # 그림 모델의 계열 낱말
 
 
 BRANDS: dict[str, Brand] = {b.key: b for b in [
     Brand("claude", "Claude", "C", "#c96442", "https://claude.ai", "https://claude.ai/settings/usage",
           "anthropic", tasks=("글쓰기", "검토", "요약"), prefer=("sonnet", "haiku", "opus"),
-          key_help="Anthropic 콘솔의 API Keys 에서 만듭니다"),
+          key_help="Anthropic 콘솔의 API Keys 에서 만듭니다", maker="Anthropic",
+          key_url="https://console.anthropic.com/settings/keys", prefixes=("sk-ant-",),
+          top=("sonnet", "opus"), fast=("haiku",)),
     Brand("chatgpt", "ChatGPT", "G", "#10a37f", "https://chatgpt.com", "https://platform.openai.com/usage",
           "openai", tasks=("글쓰기", "번역", "요약"), prefer=("gpt-4o-mini", "gpt-4o", "gpt-4", "gpt"),
-          key_help="OpenAI 플랫폼의 API keys 에서 만듭니다"),
+          key_help="OpenAI 플랫폼의 API keys 에서 만듭니다", maker="OpenAI",
+          key_url="https://platform.openai.com/api-keys", prefixes=("sk-",),
+          top=("gpt",), fast=("mini", "nano")),
     Brand("gemini", "Gemini", "✦", "#4285f4", "https://gemini.google.com", "https://aistudio.google.com/usage",
           "gemini", tasks=("웹사이트 조사", "단순 정보 확인", "요약"), prefer=("flash", "pro"),
-          key_help="Google AI Studio 의 Get API key 에서 만듭니다"),
+          key_help="Google AI Studio 의 Get API key 에서 만듭니다", maker="Google AI Studio",
+          key_url="https://aistudio.google.com/app/apikey", prefixes=("AIza",),
+          top=("pro",), fast=("flash",), image=("image",)),
     Brand("grok", "Grok", "X", "#111111", "https://grok.com", "https://console.x.ai",
-          "openai", "https://api.x.ai/v1", tasks=("동영상", "단순 정보 확인"), prefer=("grok",),
-          key_help="xAI 콘솔의 API Keys 에서 만듭니다"),
+          "openai", "https://api.x.ai/v1", tasks=("단순 정보 확인", "웹사이트 조사"), prefer=("grok",),
+          key_help="xAI 콘솔의 API Keys 에서 만듭니다", maker="xAI",
+          key_url="https://console.x.ai", prefixes=("xai-",),
+          top=("grok",), fast=("fast", "mini")),
     Brand("nanobanana", "나노바나나", "🍌", "#f5b301", "https://gemini.google.com", "https://aistudio.google.com/usage",
           "gemini", tasks=("이미지",), prefer=("image",),
-          key_help="Google AI Studio 의 Get API key 에서 만듭니다 (Gemini 와 같은 키)"),
+          key_help="Google AI Studio 의 Get API key 에서 만듭니다 (Gemini 와 같은 키)", maker="Google AI Studio",
+          key_url="https://aistudio.google.com/app/apikey", prefixes=("AIza",), image=("image",)),
     Brand("perplexity", "Perplexity", "P", "#1f8a8a", "https://www.perplexity.ai",
           "https://www.perplexity.ai/settings/api", "openai", "https://api.perplexity.ai",
           tasks=("웹사이트 조사", "단순 정보 확인"), prefer=("sonar",),
-          key_help="Perplexity 설정의 API 에서 만듭니다"),
+          key_help="Perplexity 설정의 API 에서 만듭니다", maker="Perplexity",
+          key_url="https://www.perplexity.ai/settings/api", prefixes=("pplx-",),
+          top=("sonar-pro", "sonar"), fast=("sonar",), fast_not=("pro", "reasoning", "deep")),
     Brand("aside", "Aside", "A", "#6b5bd2", can_key=False, tasks=("웹사이트 조사",)),
     Brand("other", "기타", "+", "#6b7280", tasks=()),
 ]}
+
+#: 일마다 «누가 먼저 맡나». 여러 회사를 연결했을 때 자동으로 나누는 차례다(우리의 추천일 뿐, 고급에서 바꿀 수 있다).
+TASK_BEST = {
+    "글쓰기": ("claude", "chatgpt", "gemini", "grok", "perplexity"),
+    "검토": ("claude", "chatgpt", "gemini", "grok", "perplexity"),
+    "요약": ("gemini", "claude", "chatgpt", "grok", "perplexity"),
+    "번역": ("chatgpt", "claude", "gemini", "grok", "perplexity"),
+    "웹사이트 조사": ("perplexity", "gemini", "grok", "chatgpt", "claude"),
+    "단순 정보 확인": ("gemini", "perplexity", "grok", "chatgpt", "claude"),
+    "이미지": ("nanobanana", "gemini"),
+    "동영상": (),
+}
+TOP_TASKS = ("글쓰기", "검토")           # 좋은 모델을 쓰는 일. 나머지 글 일은 빠른 모델.
 
 
 def brand_of(provider: dict) -> Brand:
@@ -64,6 +96,16 @@ def brand_of(provider: dict) -> Brand:
     return BRANDS["other"]
 
 
+def detect_brand(code: str) -> list[str]:
+    """붙여 넣은 연결 코드의 앞글자로 어느 회사 것인지 짐작한다. 모르면 빈 목록."""
+    code = (code or "").strip()
+    found = [(len(p), b.key) for b in BRANDS.values() for p in b.prefixes if code.startswith(p)]
+    if not found:
+        return []
+    longest = max(n for n, _ in found)                 # «sk-ant-» 는 «sk-» 보다 길다 → Claude
+    return [key for n, key in found if n == longest]
+
+
 def pick_model(brand: Brand, models: list[str]) -> str:
     """그 회사가 알려 준 모델 목록에서 하나 고른다. 목록에 없는 이름은 만들지 않는다."""
     for word in brand.prefer:
@@ -71,6 +113,58 @@ def pick_model(brand: Brand, models: list[str]) -> str:
         if hits:
             return hits[-1] if word in ("sonnet", "haiku", "opus", "flash", "pro", "sonar", "grok") else hits[0]
     return models[0] if models else ""
+
+
+#: 글을 쓰는 모델이 아닌 것들 — 이름에 이 낱말이 있으면 글 일에는 고르지 않는다.
+_NOT_TEXT = ("embed", "tts", "audio", "realtime", "whisper", "transcribe", "moderation", "image", "imagen", "veo",
+             "dall", "sora", "video", "live", "aqa", "guard", "robotics", "computer", "instruct", "search", "code")
+_UNSTABLE = ("preview", "exp", "beta", "test")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{8}|-\d{4}(?=$|-)")
+
+
+def _newness(name: str) -> tuple:
+    """이름만 보고 «더 최신» 을 가린다: 정식판 먼저, 판 번호가 큰 것, 같으면 짧은 이름(날짜 없는 별칭)."""
+    low = name.lower()
+    version = tuple(int(n) for n in re.findall(r"\d+", _DATE.sub("", low)))
+    return (not any(w in low for w in _UNSTABLE), version, -len(name))
+
+
+def _latest(models: list[str], words: tuple, avoid: tuple = ()) -> str:
+    for word in words:                                   # 앞에 적은 계열부터
+        hits = [m for m in models if word in m.lower() and not any(a in m.lower() for a in avoid if a not in word)]
+        if hits:
+            return max(hits, key=_newness)
+    return ""
+
+
+def pick_models(brand: Brand, models: list[str]) -> dict[str, str]:
+    """목록에서 «좋은 모델 · 빠른 모델 · 그림 모델» 을 고른다 → {"top","fast","image"}.
+
+    모델 이름을 적어 두지 않는다. **계열 낱말**(sonnet, flash, mini …)로 추려 그 가운데 가장 최신을 고르므로
+    회사가 새 모델을 내도 깨지지 않는다. 목록에 없는 이름은 만들지 않는다.
+    """
+    text = [m for m in models if not any(w in m.lower() for w in _NOT_TEXT)]
+    top = _latest(text, brand.top, brand.fast)
+    fast = _latest(text, brand.fast, brand.fast_not)
+    if not top and not fast and (brand.top or brand.fast or not brand.image):
+        top = fast = (text or [""])[0]                # 계열 낱말이 하나도 안 맞으면 — 목록의 첫 글 모델
+    image = _latest([m for m in models if "imagen" not in m.lower()], brand.image)
+    return {"top": top or fast, "fast": fast or top, "image": image}
+
+
+def models_by_task(brand: Brand, picked: dict[str, str]) -> dict[str, str]:
+    """일 → 쓸 모델. 글쓰기·검토는 좋은 모델, 나머지 글 일은 빠른 모델, 이미지는 그림 모델."""
+    out = {}
+    for task in TASK_BEST:
+        if task == "이미지":
+            model = picked["image"]
+        elif task == "동영상":
+            model = ""
+        else:
+            model = picked["top"] if task in TOP_TASKS else picked["fast"]
+        if model:
+            out[task] = model
+    return out
 
 
 #: 업무 → (아이콘, 짧은 이름). 화면의 칩과 단계 체인에 쓴다.

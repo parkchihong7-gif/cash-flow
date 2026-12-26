@@ -87,7 +87,7 @@ def _key(provider: dict) -> str:
     name = (provider.get("env_key") or "").strip()
     value = os.environ.get(name, "").strip() if name else ""
     if not value:
-        raise EngineError("키가 아직 없습니다. 연결 화면의 이 AI 카드에서 [키 넣기] 를 눌러 주세요", "setup")
+        raise EngineError("아직 연결되지 않았습니다. 연결 화면에서 이 AI 의 [연결] 을 눌러 주세요", "setup")
     return value
 
 

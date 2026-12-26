@@ -54,6 +54,12 @@ label.f{display:block;font-weight:700;font-size:14px;margin:12px 0 5px}
 input[type=text],input[type=password],input[type=number],input[type=time],input[type=url],select,textarea{width:100%;border:1px solid #cfd6df;border-radius:10px;padding:10px 12px;background:#fff}
 textarea{min-height:92px;resize:vertical}textarea.big{min-height:120px;font-size:17px}
 input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent)}
+.prow{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line);flex-wrap:wrap}
+.prow:first-of-type{border-top:0}.prow .grow{min-width:150px}
+dialog.dlg{border:0;border-radius:16px;padding:20px;width:min(520px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;box-shadow:0 20px 60px rgba(20,30,50,.3);color:var(--ink)}
+dialog.dlg::backdrop{background:rgba(20,30,50,.45)}
+details.card>summary{cursor:pointer}
+.btn.busy{opacity:.6;pointer-events:none}
 .switch{position:relative;display:inline-block;width:50px;height:28px;flex:none}
 .switch button{position:absolute;inset:0;border:0;border-radius:28px;background:#c9d0da;cursor:pointer;padding:0}
 .switch button::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:left .15s}
@@ -109,22 +115,24 @@ $$('[data-show]').forEach(function(b){b.addEventListener('click',function(){$$(b
 $$('[data-fill]').forEach(function(b){b.addEventListener('click',function(){var t=$(b.dataset.fill);t.value=b.dataset.text;t.focus();t.dispatchEvent(new Event('input'))})});
 // 명령: 주소가 있으면 웹 버튼을 보인다
 var cmd=$('#cmdtext');if(cmd){var web=$('#webrow');function sync(){if(web)web.classList.toggle('hide',!/https:\/\/\S+/.test(cmd.value))}cmd.addEventListener('input',sync);sync()}
-// 마법사
-$$('.wiz').forEach(function(w){var steps=$$('[data-step]',w),dots=$$('.wizdots i',w),at=0;
-  function show(n){at=Math.max(0,Math.min(steps.length-1,n));steps.forEach(function(s,i){s.classList.toggle('show',i===at)});dots.forEach(function(d,i){d.classList.toggle('on',i<=at)});w.dispatchEvent(new Event('step'))}
-  $$('[data-next]',w).forEach(function(b){b.addEventListener('click',function(){
-    var need=$$('[data-need]',steps[at]).filter(function(g){return !$$('input:checked',g).length});
-    if(need.length){need[0].classList.add('shake');alert(need[0].dataset.need);return}show(at+1)})});
-  $$('[data-prev]',w).forEach(function(b){b.addEventListener('click',function(){show(at-1)})});show(0)});
-// AI 추가: 종류에 따라 추천 일·연결 방법을 맞춘다
-var add=$('#addai');if(add){function brand(){var r=$('input[name=brand]:checked',add);return r?r.dataset:null}
-  add.addEventListener('step',function(){var b=brand();if(!b)return;
-    $$('[data-brandname]',add).forEach(function(x){x.textContent=b.name});
-    var keyOk=b.cankey==='1';$('#how-key-wrap',add).classList.toggle('hide',!keyOk);
-    if(!keyOk){var pc=$('input[name=how][value=pc]',add);pc.checked=true;pc.dispatchEvent(new Event('change'))}
-    $('#keyhelp',add).textContent=b.keyhelp||'';$('#othername',add).classList.toggle('hide',b.key!=='other');
-    if(add.dataset.for!==b.key){add.dataset.for=b.key;var rec=(b.tasks||'').split('|');$$('input[data-task]',add).forEach(function(c){c.checked=rec.indexOf(c.dataset.task)>=0})}});
-  $$('input[name=how]',add).forEach(function(r){r.addEventListener('change',function(){$('#keybox',add).classList.toggle('hide',$('input[name=how]:checked',add).value!=='api')})})}
+// 연결: [연결] 을 누르면 작은 창
+$$('[data-open]').forEach(function(b){b.addEventListener('click',function(){var d=$(b.dataset.open);if(!d)return;
+  if(d.showModal)d.showModal();else d.setAttribute('open','');var i=$('input[data-code]',d);if(i)i.focus()})});
+$$('dialog.dlg').forEach(function(d){$$('[data-close]',d).forEach(function(x){x.addEventListener('click',function(){if(d.close)d.close();else d.removeAttribute('open')})});
+  d.addEventListener('click',function(ev){if(ev.target===d&&d.close)d.close()})});
+// 연결: 붙여 넣은 코드의 앞글자로 어느 회사 것인지 알아본다
+var pl=$('#providers');if(pl){var pre=JSON.parse(pl.dataset.prefixes||'[]');
+  function guess(v){var best=0,hit=[];pre.forEach(function(p){if(v.indexOf(p[0])===0){if(p[0].length>best){best=p[0].length;hit=[p]}else if(p[0].length===best)hit.push(p)}});return hit}
+  $$('input[data-code]').forEach(function(inp){var box=$('[data-guess]',inp.form);inp.addEventListener('input',function(){
+    var v=inp.value.trim(),hit=guess(v),mine=inp.dataset.code;box.classList.add('hide');box.textContent='';
+    if(!hit.length||mine==='other'||hit.some(function(h){return h[1]===mine}))return;
+    var h=hit[0],t=document.createElement('span');t.className='grow';t.textContent='이건 '+h[2]+' 의 연결 코드 같아요. '+h[2]+' 로 연결할까요?';
+    var go=document.createElement('button');go.type='button';go.className='btn sm primary';go.textContent=h[2]+' 로 연결';
+    go.addEventListener('click',function(){var to=$('#dlg-'+h[1]),me=inp.closest('dialog');if(!to)return;var ti=$('input[data-code]',to);ti.value=v;inp.value='';
+      if(me&&me.close)me.close();if(to.showModal)to.showModal();else to.setAttribute('open','');ti.dispatchEvent(new Event('input'));ti.focus()});
+    box.appendChild(t);box.appendChild(go);box.classList.remove('hide')})})}
+// 누르면 «…하는 중» — 두 번 눌리지 않게
+$$('form[data-busy]').forEach(function(f){f.addEventListener('submit',function(){var b=$('button.primary',f);if(b){b.textContent=f.dataset.busy;b.classList.add('busy')}})});
 // 루틴 만들기: 템플릿을 고르면 단계가 채워진다
 var rt=$('#newroutine');if(rt){$$('input[name=tmpl]',rt).forEach(function(r){r.addEventListener('change',function(){
     var d=JSON.parse(r.dataset.steps);$('#rname',rt).value=r.dataset.name==='빈 루틴'?'':r.dataset.name;

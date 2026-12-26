@@ -7,18 +7,19 @@
 from __future__ import annotations
 
 import html
+from urllib.parse import quote
 import re
 import json
 from dataclasses import dataclass, field
 
-from . import keep, schedule, vault
+from . import keep, runner, schedule, vault
 from .catalog import BRANDS, SAY_TO_CLAUDE, TASK_ICON, TEMPLATES, WHEN, brand_of, task_chip
 from .space import CLIENT, OWNER, Who
 from .store import APPROVAL_STATUS, MEMBER_PRESETS, RUN_STATUS, USAGE_PRESETS, Store
 from .tasks import ALWAYS_REVIEW, STEP_NAMES, TASK_NAMES
 
-VERSION = "2.0"
-NEWS = "화면을 새로 바꿨습니다 — 메뉴 7개, 사용량은 횟수로, 고객마다 작업 공간이 따로입니다."
+VERSION = "2.1"
+NEWS = "AI 연결이 쉬워졌습니다 — [연결] 을 누르고 한 번 붙여 넣으면 바로 쓰입니다."
 
 
 @dataclass
@@ -30,6 +31,7 @@ class Ctx:
     ok: str = ""
     err: str = ""
     warn: str = ""                                    # 저장은 됐는데 따로 알릴 것(연결 확인 실패 등)
+    q: dict = field(default_factory=dict)             # 주소 뒤의 고르기 값: try(방금 연결한 AI 의 일) · task(미리 고를 일)
     customers: list = field(default_factory=list)     # [(1차키 번호, 이름)] — 내가 키를 준 사람들
     doors: dict = field(default_factory=dict)         # 사장님만: {"mcp": 주소, "hook": 주소}
     keys_url: str = ""                                # 고객에게 키 주는 화면
@@ -141,8 +143,18 @@ def layout(ctx: Ctx, page: str, inner: str) -> str:
                        f'넣어 두었습니다. 실제 기록이 아닙니다.</span>{clear}</div>')
     if ctx.err:
         banners.append(f'<div class="banner bad" role="alert">⚠ {e(ctx.err)}</div>')
+    if page in ("command", "routines") and not who.preview and not ctx.store.has_ready_ai():
+        if who.can_manage:
+            banners.append(f'<div class="banner info">🔌 <span class="grow"><b>먼저 AI 를 연결해 주세요.</b> '
+                           f'연결하면 바로 쓸 수 있습니다.</span><a class="btn sm primary" href="{ctx.base}/connect">연결하기</a></div>')
+        else:
+            banners.append('<div class="banner info">🔌 아직 쓸 수 있는 AI 가 없어요. 이용 권한을 주신 분께 알려 주세요.</div>')
     if ctx.ok:
-        banners.append(f'<div class="banner ok" role="status">✓ {e(ctx.ok)}</div>')
+        go = ""
+        if page == "connect" and ctx.q.get("try") in TASK_NAMES:
+            go = (f'<span class="grow"></span><a class="btn sm primary" '
+                  f'href="{ctx.base}/command?task={quote(ctx.q["try"])}">명령 해 보기</a>')
+        banners.append(f'<div class="banner ok" role="status">✓ {e(ctx.ok)}{go}</div>')
     if ctx.warn:
         banners.append(f'<div class="banner warn" role="status">! {e(ctx.warn)}</div>')
     return (
@@ -160,7 +172,7 @@ def layout(ctx: Ctx, page: str, inner: str) -> str:
 
 # ════════════════════════════════════════════════ 홈
 def usable_ai(store: Store) -> int:
-    return sum(1 for p in store.providers(only_enabled=True) if not p["example"] and p["status"] in ("ok", "pc"))
+    return int(store.has_ready_ai())
 
 
 def auto_state() -> tuple[str, str]:
@@ -215,7 +227,7 @@ def home(ctx: Ctx) -> str:
 
     if store.settings()["onboard_done"] != "1":
         if who.can_manage:
-            first = ("AI 를 하나 연결합니다", usable_ai(store) > 0, "connect#add", "AI 연결하러 가기")
+            first = ("AI 를 하나 연결합니다 — [연결] 한 번이면 됩니다", usable_ai(store) > 0, "connect", "연결하러 가기")
         else:
             first = ("명령을 한 번 시켜 봅니다", any(not r["example"] for r in store.runs(20)), "command", "명령하러 가기")
         steps = [first,
@@ -241,8 +253,9 @@ def home(ctx: Ctx) -> str:
 # ════════════════════════════════════════════════ 명령
 def command(ctx: Ctx) -> str:
     store, who = ctx.store, ctx.who
+    first = ctx.q.get("task") if ctx.q.get("task") in TASK_NAMES else "단순 정보 확인"
     tasks = "".join(
-        f'<label><input class="pick" type="radio" name="task" value="{e(t)}" {"checked" if t == "단순 정보 확인" else ""}>'
+        f'<label><input class="pick" type="radio" name="task" value="{e(t)}" {"checked" if t == first else ""}>'
         f'<span class="chip">{e(task_chip(t))}</span></label>' for t in TASK_NAMES)
     ai = ""
     if who.can_manage:
@@ -251,7 +264,7 @@ def command(ctx: Ctx) -> str:
         for p in store.providers(only_enabled=True):
             chips += (f'<label><input class="pick" type="radio" name="provider" value="{e(p["name"])}">'
                       f'<span class="chip">{e(p["name"])}</span></label>')
-        ai = (f'<label class="f">누구에게 시킬까요 {tip("«알아서» 는 연결 화면에서 정한 담당 AI 에게 맡깁니다.")}</label>'
+        ai = (f'<label class="f">누구에게 시킬까요 {tip("«알아서» 는 연결된 AI 가운데 그 일을 잘하는 쪽에 맡깁니다. 막히면 다음 AI 로 넘어갑니다.")}</label>'
               f'<div class="chips">{chips}</div>')
     favs = ""
     for f in store.favorites():
@@ -598,45 +611,6 @@ def provider_card(ctx: Ctx, p: dict) -> str:
         f'<div class="row" style="margin-top:8px">{extra}</div></details></div>')
 
 
-def add_wizard(ctx: Ctx) -> str:
-    tiles = ""
-    for b in BRANDS.values():
-        tiles += (f'<label><input class="pick" type="radio" name="brand" value="{b.key}" data-key="{b.key}" data-name="{e(b.name)}" '
-                  f'data-cankey="{int(b.can_key)}" data-tasks="{e("|".join(b.tasks))}" data-keyhelp="{e(b.key_help)}">'
-                  f'<span class="tile">{logo(b)}{e(b.name)}</span></label>')
-    tasks = "".join(f'<label><input class="pick" type="checkbox" name="task_{e(t)}" value="1" data-task="{e(t)}">'
-                    f'<span class="chip">{e(task_chip(t))}</span></label>' for t in TASK_NAMES)
-    lock = "" if vault.ready() else f'<p class="banner warn">{e(vault.why_not())}</p>'
-    fresh = ""
-    if any(p["example"] for p in ctx.store.providers()):
-        fresh = ('<label class="row" style="margin-top:14px;gap:8px"><input type="checkbox" name="clear_examples" value="1" checked>'
-                 '<span><b>예시 지우고 시작할까요?</b> <span class="small muted">구경용으로 넣어 둔 예시 AI·루틴·기록을 지웁니다. '
-                 '이름이 같은 예시와 헷갈리지 않습니다.</span></span></label>')
-    inner = (
-        '<div class="wizdots"><i></i><i></i><i></i></div>'
-        '<div data-step><h3>① 어떤 AI 인가요</h3>'
-        f'<div class="grid" data-need="AI 를 하나 골라 주세요">{tiles}</div>'
-        '<div class="row end" style="margin-top:14px"><button type="button" class="btn primary" data-next>다음</button></div></div>'
-        '<div data-step><h3>② <span data-brandname></span> 을(를) 어떻게 연결할까요</h3>'
-        '<div id="othername" class="hide"><label class="f">이름</label><input type="text" name="name" placeholder="예: 우리 회사 AI"></div>'
-        '<div class="grid two" data-need="연결 방법을 골라 주세요">'
-        '<label><input class="pick" type="radio" name="how" value="pc"><span class="tile">👤 내 구독 계정으로 쓰기'
-        '<span class="small muted" style="font-weight:500">접속 링크를 열어 직접 시킵니다. 내 PC 에서 하는 일로 남습니다.</span></span></label>'
-        '<label id="how-key-wrap"><input class="pick" type="radio" name="how" value="api"><span class="tile">🔑 키로 연결하기'
-        '<span class="small muted" style="font-weight:500">PC 를 꺼도 알아서 돕니다. 그 회사에서 받은 키가 필요합니다.</span></span></label></div>'
-        f'<div id="keybox" class="hide">{lock}<label class="f" for="newkey">키 붙여넣기</label>'
-        '<input type="password" id="newkey" name="key" autocomplete="off" placeholder="여기에 붙여 넣으세요">'
-        '<p class="help"><span id="keyhelp"></span> · 저장한 뒤에는 화면에 다시 보여 주지 않습니다.</p></div>'
-        '<div class="row end" style="margin-top:14px"><button type="button" class="btn" data-prev>이전</button>'
-        '<button type="button" class="btn primary" data-next>다음</button></div></div>'
-        '<div data-step><h3>③ 어떤 일을 시킬까요</h3><p class="help">잘하는 일을 미리 골라 두었습니다. 바꿔도 됩니다.</p>'
-        f'<div class="chips">{tasks}</div>{fresh}'
-        '<div class="row end" style="margin-top:14px"><button type="button" class="btn" data-prev>이전</button>'
-        '<button class="btn primary big">연결하기</button></div></div>')
-    wizard = form(ctx, "provider_add", "connect", inner, 'id="addai" class="wiz"')
-    return f'<div class="card" id="add"><h2>＋ AI 추가</h2>{wizard}</div>'
-
-
 def duty_card(ctx: Ctx) -> str:
     store = ctx.store
     names = [p["name"] for p in store.candidates()]        # 진짜 AI 가 있으면 예시는 후보에 없다
@@ -644,6 +618,9 @@ def duty_card(ctx: Ctx) -> str:
     rows = ""
     for task in TASK_NAMES:
         main, backup = saved.get(task, ("", ""))
+        if store.auto_on():                                # 자동일 때는 지금 실제로 가는 차례를 보여 준다
+            order = store.ranked(task)
+            main, backup = (order + ["", ""])[0], (order + ["", ""])[1]
         main = main if main in names else store.pick(task)
 
         def opts(current: str) -> str:
@@ -653,8 +630,12 @@ def duty_card(ctx: Ctx) -> str:
                  f'<select name="main_{e(task)}" style="max-width:170px" aria-label="{e(task)} 담당">{opts(main)}</select>'
                  f'<span class="small muted">막히면</span>'
                  f'<select name="backup_{e(task)}" style="max-width:170px" aria-label="{e(task)} 막히면">{opts(backup)}</select></div>')
+    auto = store.auto_on()
+    head = (f'<label class="row" style="gap:8px;margin-bottom:8px"><input type="checkbox" name="auto" value="1" {"checked" if auto else ""}>'
+            '<span><b>자동으로 나누기 (추천)</b> <span class="small muted">연결된 AI 가운데 그 일을 잘하는 쪽에 맡기고, '
+            '막히면 다음 AI 로 넘깁니다. 직접 정하려면 체크를 풀고 아래에서 고른 뒤 저장하세요.</span></span></label>')
     return (f'<div class="card"><h2>누가 무엇을 맡나요</h2>'
-            + form(ctx, "duty", "connect", rows + '<div class="row end" style="margin-top:10px"><button class="btn primary">저장</button></div>')
+            + form(ctx, "duty", "connect", head + rows + '<div class="row end" style="margin-top:10px"><button class="btn primary">저장</button></div>')
             + "</div>")
 
 
@@ -670,11 +651,6 @@ def claude_card(ctx: Ctx) -> str:
         return f'<div class="check {"done" if done else ""}"><span class="mark"></span><div class="grow">{text}</div></div>'
     copy_mcp = (f'<button type="button" class="btn sm" data-copy="{e(mcp)}">연결 주소 복사</button>' if mcp else
                 '<span class="small muted">서버에 연결 열쇠가 아직 없습니다 — 아래 «자세히» 를 보세요</span>')
-    aside_text = ("아래 주소를 열어 쪽지를 읽으세요. " + (hook or "[PC 문 주소]") + "\n"
-                  "1) «발행할 글» 이 있으면 위에서부터 하나만 내 블로그에 새 글로 올립니다. 제목과 본문은 쪽지에 적힌 그대로 씁니다. "
-                  "올린 뒤 그 글의 주소를 쪽지의 «올린 글 주소» 칸에 적고 [올렸습니다] 를 누릅니다.\n"
-                  "2) «PC 할 일» 이 있으면 하나만 골라, 적힌 계정으로 적힌 지시대로 하고, 결과를 «결과» 칸에 붙여 [결과 보내기] 를 누릅니다. "
-                  "못 하면 까닭을 적고 [못 했습니다] 를 누릅니다.\n쪽지에 없는 일은 하지 않습니다. 할 것이 없으면 그대로 끝냅니다.")
     no_hook = "" if hook else ' <span class="small muted">서버에 PC 문 열쇠가 아직 없어 주소 자리가 비어 있습니다</span>'
     return (
         '<div class="card"><h2>Claude 에게 말로 시키기</h2>'
@@ -686,7 +662,7 @@ def claude_card(ctx: Ctx) -> str:
         '연결 주소는 비밀번호와 같으니 다른 곳에 붙이지 마세요.</p>'
         '<h2 style="margin-top:18px">Aside 가 내 PC 에서 일을 가져가게 하기</h2>'
         '<p class="help">Aside 루틴을 <b>하나만</b> 만들고 아래 문구를 붙여 넣으면, 승인한 글과 구독 계정 일을 가져가서 해 줍니다.</p>'
-        f'<textarea class="hide" id="asidetext">{e(aside_text)}</textarea>'
+        f'<textarea class="hide" id="asidetext">{e(aside_text(hook))}</textarea>'
         '<button type="button" class="btn" data-copy="#asidetext">Aside 루틴 문구 복사</button>'
         f'{no_hook}'
         '<details style="margin-top:12px"><summary>자세히 (서버 관리자용)</summary>'
@@ -697,20 +673,134 @@ def claude_card(ctx: Ctx) -> str:
         '</details></div>')
 
 
+def aside_text(hook: str) -> str:
+    return ("아래 주소를 열어 쪽지를 읽으세요. " + (hook or "[PC 문 주소]") + "\n"
+            "1) «발행할 글» 이 있으면 위에서부터 하나만 내 블로그에 새 글로 올립니다. 제목과 본문은 쪽지에 적힌 그대로 씁니다. "
+            "올린 뒤 그 글의 주소를 쪽지의 «올린 글 주소» 칸에 적고 [올렸습니다] 를 누릅니다.\n"
+            "2) «PC 할 일» 이 있으면 하나만 골라, 적힌 계정으로 적힌 지시대로 하고, 결과를 «결과» 칸에 붙여 [결과 보내기] 를 누릅니다. "
+            "못 하면 까닭을 적고 [못 했습니다] 를 누릅니다.\n쪽지에 없는 일은 하지 않습니다. 할 것이 없으면 그대로 끝냅니다.")
+
+
+def brand_rows(store: Store, brand) -> list[dict]:
+    """이 회사로 연결해 둔 진짜 AI 들(예시 제외)."""
+    return [p for p in store.providers() if not p["example"] and brand_of(p).key == brand.key]
+
+
+def row_state(store: Store, rows: list[dict]) -> tuple[str, str, bool]:
+    """목록 한 줄의 상태: (색, 글, 연결됐나)."""
+    api = [p for p in rows if p["connect"] == "api" and p["enabled"]]
+    pc = [p for p in rows if p["connect"] == "pc" and p["enabled"]]
+    if api:
+        p = api[0]
+        if p["status"] == "failed":
+            return "bad", runner.why(p["status_note"]), False
+        if store.ready(p):
+            jobs = "·".join(task_chip(t).split(" ", 1)[1] for t in runner.serving(store, p["name"]))
+            return "ok", "✓ 연결됨" + (f" · {jobs} 담당" if jobs else " · 다른 AI 가 막히면 대신합니다"), True
+    if pc:
+        tone, text = runner.pc_state(store)
+        return tone, text, True
+    if rows:
+        return "", "꺼 두었습니다", False
+    return "", "연결 안 됨", False
+
+
+def connect_dialog(ctx: Ctx, brand, rows: list[dict]) -> str:
+    """[연결] 을 누르면 뜨는 작은 창 하나. 단계가 없다 — 붙여 넣고 [연결]."""
+    owner = ctx.who.role == OWNER and not ctx.door
+    parts = [f'<div class="row" style="margin-bottom:14px"><span class="logo" style="background:{brand.color}">{e(brand.logo)}</span>'
+             f'<h2 class="grow" style="margin:0">{e(brand.name)} 연결</h2>'
+             '<button type="button" class="btn sm" data-close aria-label="닫기">✕</button></div>']
+    if brand.can_key:
+        other = ""
+        if brand.key == "other":
+            kinds = "".join(f'<option value="{k}">{label}</option>' for k, label in
+                            (("openai", "ChatGPT 와 같은 방식(대부분)"), ("anthropic", "Claude 와 같은 방식"), ("gemini", "Gemini 와 같은 방식")))
+            other = ('<label class="f">이름</label><input type="text" name="name" required placeholder="예: 우리 회사 AI">'
+                     '<label class="f">그 서비스가 알려 준 접속 주소</label><input type="url" name="base_url" required placeholder="https://">'
+                     f'<label class="f">방식</label><select name="api_kind">{kinds}</select>')
+        opener = (f'<a class="btn" href="{e(brand.key_url)}" target="_blank" rel="noopener noreferrer">'
+                  f'{e(brand.maker)} 에서 연결 코드 만들기 ↗</a>'
+                  '<p class="help">그 화면에서는 «API key» 라고 부릅니다. 비밀번호 같은 것이니, 만들어서 복사해 와 아래에 붙여 넣으세요.</p>'
+                  if brand.key_url else '<p class="help">그 서비스에서 받은 연결 코드(비밀번호 같은 것)를 붙여 넣으세요.</p>')
+        lock = "" if vault.ready() else f'<p class="banner warn">{e(vault.why_not())}</p>'
+        inner = (f'<input type="hidden" name="brand" value="{brand.key}">{other}'
+                 f'<label class="f" for="code-{brand.key}">여기에 붙여 넣기</label>'
+                 f'<input type="password" id="code-{brand.key}" name="code" required autocomplete="off" data-code="{brand.key}" '
+                 'placeholder="연결 코드를 붙여 넣으세요">'
+                 '<div class="banner info hide" data-guess style="margin-top:8px"></div>'
+                 '<div class="row end" style="margin-top:12px"><button class="btn primary big">연결</button></div>'
+                 '<p class="help">누르면 저장하고, 알맞은 모델을 고르고, 짧은 시험 질문을 한 번 보내 봅니다(몇 초 걸립니다). '
+                 '붙여 넣은 값은 암호로 보관하고 화면에 다시 보여 주지 않습니다.</p>')
+        parts.append(opener + lock + form(ctx, "connect", "connect", inner, 'data-busy="연결하는 중…"'))
+    if owner and brand.key not in ("other", "nanobanana"):
+        has_pc = any(p["connect"] == "pc" for p in rows)
+        hook = ctx.doors.get("hook", "")
+        no_hook = "" if hook else ('<p class="small muted">서버에 PC 문이 아직 없어 문구의 주소 자리가 비어 있습니다 — '
+                                   '아래 «Claude·Aside 도우미» 의 «자세히» 를 보세요.</p>')
+        body = ('<p class="help"><b>이 PC 의 Aside 로 연결</b> — 구독 계정은 서버가 직접 쓰지 않고, 내 PC 의 Aside 가 일을 가져가서 '
+                f'{e(brand.name)} 에 대신 시킵니다.</p>'
+                f'<textarea class="hide" id="aside-{brand.key}">{e(aside_text(hook))}</textarea>'
+                f'<div class="row"><button type="button" class="btn" data-copy="#aside-{brand.key}">① Aside 루틴 문구 복사</button>'
+                '<span class="small muted">② Aside 에서 루틴을 하나 만들어 붙여 넣기</span></div>' + no_hook
+                + (f'<p class="small"><span class="dot {runner.pc_state(ctx.store)[0]}"></span> {e(runner.pc_state(ctx.store)[1])}</p>'
+                   if has_pc else form(ctx, "connect_pc", "connect",
+                                       f'<input type="hidden" name="brand" value="{brand.key}">'
+                                       '<div class="row end" style="margin-top:10px"><button class="btn">③ 구독으로 연결</button></div>'))
+                + '<p class="help">구독 로그인을 서버에서 대신 쓰는 것은 그 회사 약관이 허용하지 않을 수 있어 만들지 않았습니다. '
+                  '그래서 서버는 «연결 코드», 구독은 «내 PC 의 Aside» 방식입니다.</p>')
+        parts.append(f'<details style="margin-top:14px"><summary>연결 코드 없이 구독만 쓰고 있어요</summary>{body}</details>'
+                     if brand.can_key else body)
+    return f'<dialog class="dlg" id="dlg-{brand.key}">{"".join(parts)}</dialog>'
+
+
+def provider_list(ctx: Ctx) -> str:
+    """맨 위 — 회사 목록. 줄마다 [연결] 버튼 하나."""
+    store = ctx.store
+    lines, dialogs = "", ""
+    for brand in BRANDS.values():
+        rows = brand_rows(store, brand)
+        tone, text, linked = row_state(store, rows)
+        failed = tone == "bad" and any(p["connect"] == "api" for p in rows)
+        label = "다시 붙여 넣기" if failed else ("다시 연결" if linked else "연결")
+        off = ""
+        if rows and brand.key != "other":
+            off = "".join(form(ctx, "provider_delete", "connect",
+                               f'<input type="hidden" name="id" value="{p["id"]}">'
+                               f'<button class="btn sm" data-twice="정말 끊을까요?">끊기</button>', 'class="inline"') for p in rows[:1])
+        lines += (f'<div class="prow"><span class="logo" style="background:{brand.color}">{e(brand.logo)}</span>'
+                  f'<div class="grow"><b>{e(brand.name)}</b><br>'
+                  f'<span class="small {"" if tone else "muted"}"><span class="dot {tone}"></span> {e(text)}</span></div>'
+                  f'{off}<button type="button" class="btn {"" if linked else "primary"}" data-open="#dlg-{brand.key}">{label}</button></div>')
+        dialogs += connect_dialog(ctx, brand, rows)
+    extra = [p for p in store.providers() if not p["example"] and brand_of(p).key == "other"]
+    for p in extra:                                       # «기타» 로 붙인 것들은 줄을 따로
+        tone, text, _ = row_state(store, [p])
+        lines += (f'<div class="prow"><span class="logo" style="background:#6b7280">+</span><div class="grow"><b>{e(p["name"])}</b><br>'
+                  f'<span class="small"><span class="dot {tone}"></span> {e(text)}</span></div>'
+                  + form(ctx, "provider_delete", "connect", f'<input type="hidden" name="id" value="{p["id"]}">'
+                         '<button class="btn sm" data-twice="정말 끊을까요?">끊기</button>', 'class="inline"') + '</div>')
+    prefixes = json.dumps([[pre, b.key, b.name] for b in BRANDS.values() for pre in b.prefixes], ensure_ascii=False)
+    return (f'<div class="card" id="providers" data-prefixes="{e(prefixes)}">'
+            '<p class="muted" style="margin:0 0 6px">쓰는 AI 의 <b>[연결]</b> 을 누르고 한 번 붙여 넣으면 끝입니다. '
+            '연결하는 순간부터 «명령» 과 «루틴» 에 쓰입니다.</p>'
+            f'{lines}</div>{dialogs}')
+
+
 def connect(ctx: Ctx) -> str:
     store = ctx.store
-    cards = "".join(provider_card(ctx, p) for p in store.providers())
-    if not cards:
-        cards = '<div class="card center muted">연결한 AI 가 없습니다. 아래에서 추가해 보세요.</div>'
-    out = [f'<div class="row" style="margin-bottom:12px"><span class="muted grow">AI 를 <b>몇 개든</b> 연결하고, AI 마다 맡을 일을 정합니다.</span>'
-           f'<a class="btn primary" href="#add">＋ AI 추가</a></div><div class="grid two">{cards}</div>',
-           add_wizard(ctx), duty_card(ctx)]
+    out = [provider_list(ctx)]
     if ctx.who.role == OWNER and not ctx.door:
-        out.append(claude_card(ctx))
+        out.append(f'<details class="card"><summary><b>Claude·Aside 도우미</b> <span class="small muted">말로 시키기 · 내 PC 가 일을 가져가게 하기</span></summary>'
+                   f'{claude_card(ctx)}</details>')
+    cards = "".join(provider_card(ctx, p) for p in store.providers())
+    if cards:
+        out.append('<details class="card" id="advanced"><summary><b>고급</b> <span class="small muted">AI 마다 세부 설정 · 담당 직접 정하기 '
+                   '(만지지 않아도 됩니다)</span></summary>'
+                   f'<div class="grid two" style="margin-top:12px">{cards}</div>{duty_card(ctx)}</details>')
     return "".join(out)
 
 
-# ════════════════════════════════════════════════ 설정 · 고객
 def preset_buttons(ctx: Ctx, action: str, back: str, current: str, table: dict, unit) -> str:
     buttons = "".join(f'<button class="btn {"primary" if name == current else ""}" name="preset" value="{e(name)}">'
                       f'{e(name)}<span class="small" style="font-weight:500">{e(unit(value))}</span></button>'
@@ -808,11 +898,16 @@ TROUBLE = [
     ("글이 블로그에 안 올라가요", "이 프로그램은 글을 올리지 않습니다. «발행 대기» 에서 [제목 복사]·[본문 복사] 로 직접 올리고 "
      "[올렸어요] 를 눌러 주세요.", "client"),
     ("기록에 «놓침» 이 있어요", "서버가 쉬던 동안 지나간 때입니다. 밀린 것을 몰아서 돌리지 않고 가장 최근 것 하나만 돌립니다.", "client"),
-    ("연결 확인이 빨갛게 나와요", "키가 틀렸거나 만료된 것입니다. 연결 화면에서 그 AI 의 «고급 설정» 을 열어 키를 다시 붙여 넣고 "
-     "[연결 확인] 을 눌러 보세요.", "manager"),
-    ("다른 AI 가 답했어요", "맡은 AI 가 한도에 닿았거나 막혀서 «막히면 넘길 AI» 로 넘어간 것입니다. 기록의 «자세히» 에 까닭이 적힙니다.", "manager"),
-    ("루틴 카드에 «맡을 AI 없음» 이 떠요", "그 일을 맡은 AI 가 없습니다. 연결 화면의 «누가 무엇을 맡나요» 에서 정해 주세요.", "manager"),
-    ("키를 넣었는데 저장이 안 돼요", "서버에 키 금고 열쇠가 없을 때입니다. 사장님이 Cloud Shell 에서 "
+    ("연결 줄이 빨갛게 나와요", "까닭이 그 줄에 적혀 있습니다(연결 코드가 틀림 · 한도 0 · 결제 미등록 · 인터넷 문제). "
+     "[다시 붙여 넣기] 를 눌러 새로 복사한 연결 코드를 넣어 보세요.", "manager"),
+    ("연결 코드가 뭔가요", "그 AI 회사가 내 계정에 주는 비밀번호 같은 것입니다(그 회사 화면에서는 «API key» 라고 부릅니다). "
+     "연결 창의 [… 에서 연결 코드 만들기] 를 누르면 만드는 화면이 열립니다. 채팅이나 메일에는 붙이지 마세요.", "manager"),
+    ("구독만 있는데 서버에 바로 연결은 안 되나요", "구독 로그인을 서버에서 대신 쓰는 것은 그 회사 약관이 허용하지 않을 수 있어 만들지 않았습니다. "
+     "구독은 «내 PC 의 Aside» 가 일을 가져가서 대신 하는 방식으로 연결합니다.", "manager"),
+    ("다른 AI 가 답했어요", "맡은 AI 가 한도에 닿았거나 막혀서 다음 연결된 AI 로 자동으로 넘어간 것입니다. 기록의 «자세히» 에 까닭이 적힙니다.", "manager"),
+    ("루틴 카드에 «맡을 AI 없음» 이 떠요", "그 일을 할 수 있는 AI 가 연결돼 있지 않습니다. 연결 화면에서 AI 를 [연결] 해 주세요 "
+     "(그림은 나노바나나, 동영상은 아직 서버에서 만들지 않습니다).", "manager"),
+    ("연결 코드를 넣었는데 보관이 안 돼요", "서버에 키 금고 열쇠가 없을 때입니다. 사장님이 Cloud Shell 에서 "
      "`bash products/routine-hub/cloud.sh` 를 한 번 돌리면 됩니다.", "manager"),
 ]
 BY_HAND = [

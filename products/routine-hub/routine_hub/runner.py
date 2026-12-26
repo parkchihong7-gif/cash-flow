@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import engines, notify, web
 from .store import Store, StoreError
-from .tasks import ALWAYS_REVIEW, STEP_ALIAS, WATCH
+from .tasks import ALWAYS_REVIEW, STEP_ALIAS, TASK_NAMES, WATCH
 
 AI_MARK = "※ 이 내용은 AI 가 생성했습니다."
 
@@ -46,11 +46,16 @@ def lineup(store: Store, task: str, chosen: str = "") -> list[dict]:
     main, backup = store.duty().get(task, ("", ""))
     first = chosen or store.pick(task)
     push(first)
-    if not chosen or chosen == main:
-        push(backup)                                  # 연결 화면에서 정한 «막히면 넘길 AI»
+    manual = not store.auto_on()
+    if manual and (not chosen or chosen == main):
+        push(backup)                                  # 고급에서 정한 «막히면 넘길 AI»
     if first in by_name:
-        push(by_name[first].get("fallback") or "")
-    for name in store.assignments().get(task, []):
+        push(by_name[first].get("fallback") or "")    # 그 AI 에 따로 적어 둔 «막히면 넘길 AI»
+    if manual:                                        # 사람이 담당을 정해 둔 경우 — 그 차례를 먼저 따른다
+        for name in store.assignments().get(task, []):
+            push(name)
+            push(by_name[name].get("fallback") or "")
+    for name in store.ranked(task):                   # 막히면 다음 연결된 회사로 — 사람이 고르지 않아도
         push(name)
         push(by_name[name].get("fallback") or "")
     return [by_name[n] for n in names]
@@ -92,7 +97,8 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
             skipped.append(f"{name}: {full}")
             continue
         try:
-            answer = engines.ask({**provider, "_key": store.provider_key(provider["id"])},
+            answer = engines.ask({**provider, "_key": store.provider_key(provider["id"]),
+                                  "model": store.model_for(provider, task)},
                                  system_prompt(provider, task), text,
                                  want_image=(task == "이미지"), search=search, transport=transport)
         except engines.EngineError as exc:
@@ -503,3 +509,151 @@ def check_provider(store: Store, provider_id: int, transport=None) -> dict:
         "" if model else " · 모델 목록을 받지 못했습니다. 고급 설정에 모델 이름을 적어 주세요")
     store.set_provider_status(provider_id, "ok" if model else "nomodel", "" if model else hint.strip(" ·"))
     return {"ok": True, "message": f"{provider['name']} 연결됨{hint}"}
+
+
+# ════════════════════════════════════════════════ 한 번에 연결
+def why(text: str) -> str:
+    """연결이 안 된 까닭을 쉬운 말로. 그 회사가 준 오류 글에서 가려낸다(연결 코드 값은 들어 있지 않다)."""
+    low = (text or "").lower()
+    if "연결하지 못했습니다" in text:
+        return "인터넷 문제로 그 회사에 닿지 못했어요. 잠시 뒤 다시 눌러 주세요"
+    if any(w in low for w in ("billing", "credit", "payment", "(402)", "insufficient", "purchase")):
+        return "그 회사 계정에 결제 수단이나 충전해 둔 금액이 없어요. 그 회사 화면에서 결제를 등록한 뒤 다시 해 주세요"
+    if "(429)" in low or "quota" in low or "rate limit" in low:
+        return "그 회사가 준 사용 한도가 0 이거나 이미 다 썼어요. 그 회사 화면에서 한도를 확인해 주세요"
+    if "키가 맞지" in text or "아직 연결되지" in text or "(401)" in text or "(403)" in text:
+        return "연결 코드가 맞지 않아요. 처음부터 끝까지 다시 복사해 붙여 넣어 주세요"
+    if "모델 이름이나 주소" in text:
+        return "그 회사가 쓸 수 있는 모델 목록을 알려 주지 않았어요. 고급에서 모델 이름을 적어 주세요"
+    return "그 회사 쪽에서 오류가 났어요. 잠시 뒤 다시 해 주세요 — " + text[:120]
+
+
+def _row_for(store: Store, brand, connect: str) -> dict | None:
+    """이 회사의 카드가 이미 있으면 그것을 쓴다(진짜 먼저, 없으면 예시 카드를 진짜로 바꾼다)."""
+    from .catalog import brand_of
+    rows = [p for p in store.providers() if p["connect"] == connect and brand_of(p).key == brand.key
+            and (p.get("brand") == brand.key or p["example"])]
+    rows.sort(key=lambda p: (p["example"], p["id"]))
+    return rows[0] if rows else None
+
+
+def _free_name(store: Store, name: str, tail: str) -> str:
+    """같은 이름의 예시 카드는 비켜 주고, 진짜 카드와 겹치면 꼬리말을 붙인다."""
+    for p in store.providers():
+        if p["name"] == name and p["example"]:
+            store.delete_provider(p["id"])
+    taken = {p["name"] for p in store.providers()}
+    out, n = name, 2
+    while out in taken:
+        out, n = (f"{name} ({tail})" if n == 2 else f"{name} ({tail} {n - 1})"), n + 1
+    return out
+
+
+def serving(store: Store, name: str) -> list[str]:
+    """지금 이 AI 가 맡은 일."""
+    return [t for t in TASK_NAMES if store.pick(t) == name]
+
+
+def connect(store: Store, brand_key: str, code: str, *, name: str = "", base_url: str = "", api_kind: str = "",
+            transport=None) -> dict:
+    """[연결] 한 번 — 저장 → 모델 목록 → 모델 고르기 → 짧은 시험 질문. 담당은 자동으로 나뉜다.
+
+    돌려주는 것: {saved, ok, name, message, tasks}. `saved` 는 연결 코드를 보관했는지, `ok` 는 실제로 답이 왔는지.
+    연결 코드 값은 어떤 글에도 넣지 않는다.
+    """
+    from .catalog import BRANDS, detect_brand, models_by_task, pick_models
+    brand = BRANDS.get(brand_key)
+    code = (code or "").strip()
+    if brand is None or not brand.can_key:
+        raise StoreError("어떤 AI 인지 골라 주세요")
+    if not code:
+        raise StoreError("연결 코드를 붙여 넣어 주세요")
+    guess = detect_brand(code)
+    if guess and brand.key != "other" and brand.key not in guess:
+        raise StoreError(f"이건 {BRANDS[guess[0]].name} 의 연결 코드 같아요. 목록에서 {BRANDS[guess[0]].name} 의 [연결] 을 눌러 "
+                         "붙여 넣어 주세요")
+    row = None if brand.key == "other" else _row_for(store, brand, "api")
+    made = row is None
+    if made:
+        label = (name.strip() if brand.key == "other" else "") or brand.name
+        if brand.key == "other" and not name.strip():
+            raise StoreError("이름을 적어 주세요")
+        pid = store.add_provider(_free_name(store, label, "연결 코드"), connect="api", vendor=brand.name,
+                                 tasks=list(brand.tasks), api_kind=api_kind or brand.api_kind,
+                                 base_url=base_url or brand.base_url, brand=brand.key, link=brand.link)
+    else:
+        pid = row["id"]
+        store.update_provider(pid, tasks=", ".join(brand.tasks), api_kind=brand.api_kind, base_url=brand.base_url,
+                              env_key="", fallback="")
+        if not row["enabled"]:
+            store.toggle_provider(pid)
+    try:
+        store.set_provider_key(pid, code)
+    except StoreError:
+        if made:
+            store.delete_provider(pid)                   # 보관하지 못했으면 반쪽짜리 카드를 남기지 않는다
+        raise
+    store.set_models(pid, "", {})
+    label = store.provider(pid)["name"]
+    out = {"saved": True, "ok": False, "name": label, "tasks": [], "message": ""}
+    asked = {**store.provider(pid), "_key": code}
+    try:
+        models = engines.list_models(asked, transport)
+        picked = pick_models(brand, models)
+        by_task = models_by_task(brand, picked)
+        if brand.key == "nanobanana":
+            by_task = {"이미지": picked["image"]} if picked["image"] else {}
+        default = picked["image"] if brand.key == "nanobanana" else (picked["fast"] or picked["top"])
+        if not default:
+            raise engines.EngineError("모델 이름이나 주소가 틀렸습니다 — 쓸 수 있는 모델이 목록에 없습니다", "setup")
+        store.set_models(pid, default, by_task)
+        # 이 회사가 할 수 있는 일을 모두 맡긴다 — 하나만 연결해도 «명령» 의 어느 일이든 바로 간다
+        store.update_provider(pid, tasks="이미지" if brand.key == "nanobanana" else ", ".join(
+            t for t in TASK_NAMES if t in by_task or t not in ("이미지", "동영상")))
+        if brand.key != "nanobanana":                    # 그림은 시험으로 만들지 않는다(값이 든다) — 목록 확인까지만
+            try:
+                answer = engines.ask({**asked, "model": default}, "", "연결 시험입니다. «네» 라고만 답해 주세요.",
+                                     max_tokens=64, transport=transport)
+                if answer.quota:
+                    store.set_quota(pid, answer.quota)
+            except engines.EngineError as exc:
+                if "빈 답" not in str(exc):              # 답이 비어도 그 회사까지 닿은 것이다
+                    raise
+            store.count_call(label)
+    except engines.EngineError as exc:
+        store.set_provider_status(pid, "failed", str(exc))
+        out["message"] = why(str(exc))
+        return out
+    store.set_provider_status(pid, "ok", "")
+    out.update(ok=True, tasks=serving(store, label))
+    return out
+
+
+def connect_pc(store: Store, brand_key: str) -> dict:
+    """구독 계정 — 서버가 부르지 않고, 내 PC 의 Aside 가 일을 가져가서 한다."""
+    from .catalog import BRANDS
+    brand = BRANDS.get(brand_key)
+    if brand is None or brand.key in ("other", "nanobanana"):
+        raise StoreError("어떤 AI 인지 골라 주세요")
+    row = _row_for(store, brand, "pc")
+    if row is None or row["example"]:
+        pid = store.add_provider(_free_name(store, brand.name, "구독"), connect="pc", vendor=brand.name,
+                                 tasks=list(brand.tasks), brand=brand.key, link=brand.link)
+    else:
+        pid = row["id"]
+    store.set_provider_status(pid, "pc", "")
+    return {"name": store.provider(pid)["name"]}
+
+
+def pc_state(store: Store) -> tuple[str, str]:
+    """내 PC(Aside)가 마지막으로 일을 가져간 때로 연결을 가린다. (색, 글)"""
+    from . import schedule
+    seen = store.settings()["pc_seen"]
+    try:
+        gap = (schedule.now() - schedule.datetime.strptime(seen, "%Y-%m-%d %H:%M")).total_seconds() / 60
+    except ValueError:
+        return "warn", "대기 중 — 내 PC 가 아직 일을 가져간 적이 없어요"
+    if gap <= 24 * 60:
+        ago = "방금" if gap < 2 else f"{gap:.0f}분 전에" if gap < 90 else f"{gap / 60:.0f}시간 전에"
+        return "ok", f"연결됨 — 내 PC 가 {ago} 일을 가져갔어요"
+    return "bad", f"최근 없음 — 내 PC 가 마지막으로 일을 가져간 때 {seen[5:]}"

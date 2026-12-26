@@ -98,6 +98,7 @@ MIGRATIONS = [
     ("providers", "brand", "TEXT DEFAULT ''"),
     ("providers", "link", "TEXT DEFAULT ''"),
     ("providers", "quota_seen", "TEXT DEFAULT ''"),
+    ("providers", "task_models", "TEXT DEFAULT ''"),   # 일 → 모델(JSON). 연결할 때 그 회사 목록에서 자동으로 고른다
     ("providers", "quota_at", "TEXT DEFAULT ''"),
 ]
 
@@ -113,7 +114,9 @@ DEFAULT_SETTINGS = {"ai_label": "1", "notify": "", "last_tick": "",
                     "usage_preset": DEFAULT_PRESET, "member_preset": DEFAULT_PRESET, "approver": "",
                     "onboard_done": "", "ws_role": "", "ws_key": "", "ws_tenant": "", "ws_name": "",
                     # 7단계 — 텔레그램 대화방 번호(비밀 아님. 봇 토큰은 환경변수에만), 읽은 데까지, 하루 발행 편수
-                    "telegram_chat": "", "telegram_offset": "0", "publish_per_day": "3"}
+                    "telegram_chat": "", "telegram_offset": "0", "publish_per_day": "3",
+                    # 연결 개편 — 담당을 자동으로 나눌지("0" 이면 고급의 담당표대로), PC 가 마지막으로 일을 가져간 때
+                    "duty_auto": "1", "pc_seen": ""}
 PC_STATUS = {"todo": "기다림", "done": "끝남", "failed": "못 함"}
 
 
@@ -386,6 +389,7 @@ class Store:
         for name in (main, backup):
             if name and name not in names:
                 raise StoreError(f"«{name}» 이라는 AI 가 없습니다")
+        self.set_setting("duty_auto", "0")               # 사람이 정했으면 그대로 따른다
         with self._db() as db:
             db.execute("INSERT INTO duty(task,main,backup) VALUES(?,?,?) ON CONFLICT(task) DO UPDATE SET "
                        "main=excluded.main, backup=excluded.backup", (task, main, "" if backup == main else backup))
@@ -415,6 +419,10 @@ class Store:
         for row in rows:
             row["task_list"] = split_tasks(row["tasks"])
             row["has_key"] = row["id"] in keyed
+            try:
+                row["models"] = json.loads(row.get("task_models") or "{}")
+            except ValueError:
+                row["models"] = {}
         return [r for r in rows if r["enabled"]] if only_enabled else rows
 
     def toggle_provider(self, provider_id: int) -> bool:
@@ -439,6 +447,51 @@ class Store:
             rows = [r for r in rows if not r["example"]]
         return sorted(rows, key=lambda r: not self.can_work(r))      # 안정 정렬 — 같은 쪽 안에서는 등록 순서
 
+    # ── 자동 담당: 연결된 회사들끼리 일을 나눈다. 사람이 고르지 않아도 «명령» 이 바로 간다.
+    def auto_on(self) -> bool:
+        if self.pool:
+            return self.pool.auto_on()
+        return self.settings()["duty_auto"] != "0"
+
+    @staticmethod
+    def able(provider: dict, task: str) -> bool:
+        """이 AI 가 이 일을 맡는가 — «시킬 일» 에 들어 있는 일만. [연결] 은 그 회사가 할 수 있는 일을 모두 넣어 둔다."""
+        return task in provider["task_list"]
+
+    def ready(self, provider: dict) -> bool:
+        """서버가 지금 바로 부를 수 있는가 — 연결 코드가 있고, 연결에 실패한 상태가 아니다."""
+        return provider["connect"] == "api" and self.can_work(provider) and provider["status"] != "failed"
+
+    def ranked(self, task: str) -> list[str]:
+        """이 일을 맡을 차례. 바로 부를 수 있는 회사가 먼저(일마다 추천 순서), 그다음 내 PC 구독, 마지막이 막힌 회사."""
+        if self.pool:
+            return self.pool.ranked(task)
+        from .catalog import TASK_BEST
+        best = TASK_BEST.get(task, ())
+
+        def order(p: dict) -> tuple:
+            brand = p.get("brand") or ""                  # [연결] 로 붙인 것만 추천 순서를 따른다. 나머지는 등록 순서
+            tier = 0 if self.ready(p) else 1 if p["connect"] == "pc" else 2
+            return (tier, best.index(brand) if brand in best else 50, p["id"])
+        return [p["name"] for p in sorted((p for p in self.candidates() if self.able(p, task)), key=order)]
+
+    def has_ready_ai(self) -> bool:
+        """진짜 AI 가 하나라도 쓸 수 있게 연결돼 있는가. 없으면 화면이 «먼저 연결» 을 안내한다."""
+        return any(not p["example"] and (self.ready(p) or p["connect"] == "pc")
+                   for p in self.providers(only_enabled=True))
+
+    def set_models(self, provider_id: int, model: str, by_task: dict) -> None:
+        """연결할 때 고른 모델을 적어 둔다. 연결 상태는 건드리지 않는다."""
+        if self.pool:
+            raise StoreError("AI 연결은 이 작업 공간에서 바꿀 수 없습니다")
+        with self._db() as db:
+            db.execute("UPDATE providers SET model=?, task_models=? WHERE id=?",
+                       (model, json.dumps(by_task, ensure_ascii=False), provider_id))
+
+    @staticmethod
+    def model_for(provider: dict, task: str) -> str:
+        return provider["models"].get(task) or provider["model"]
+
     def assignments(self) -> dict[str, list[str]]:
         """업무별 담당표 — 업무 낱말 → 맡은 AI 이름들(1순위부터). 후보는 `candidates()`."""
         table: dict[str, list[str]] = {}
@@ -452,6 +505,8 @@ class Store:
 
         담당을 따로 정해 두었으면(연결 화면의 «글쓰기: [Claude]») 그 AI, 아니면 그 일을 맡겠다고 한 첫 AI.
         """
+        if self.auto_on():
+            return (self.ranked(task) or [""])[0]
         live = {p["name"] for p in self.candidates()}
         main, backup = self.duty().get(task, ("", ""))
         for name in (main, backup):
