@@ -2598,7 +2598,8 @@ def test_Aside_가_간격의_세_배를_넘겨_안_오면_빨갛게_알린다(as
     beat = w.post("heartbeat", worker="aside-pc", interval_min=2, version="7").json()
     assert beat["ok"] and beat["recommended_interval_min"] == 5
     aside_state = w.get("state").json()["aside"]
-    assert aside_state == {**aside_state, "interval_min": 2, "worker": "aside-pc", "version": "7", "late": False}
+    assert aside_state == {**aside_state, "interval_min": 2, "worker": "aside-pc", "late": False}
+    assert aside_state["workers"][0] == {**aside_state["workers"][0], "name": "aside-pc", "interval_min": 2, "version": "7"}
     _post(boss, BOSS, "command", _back="command", text="요약해 줘", task="요약")
     assert "보통 2분 안에 가져갑니다" in boss.get(f"{BOSS}/command").text
     store = Store()
@@ -2683,3 +2684,78 @@ def test_한_열쇠는_1분에_60번까지만_받는다(aside_pc):
     assert codes[:60] == [200] * 60 and codes[60:] == [429, 429]
     assert "wait" in w.get("state").json()["hint"]
     mount._hits.clear()
+
+
+@pc_only
+def test_붙어서_기다리면_일의_요약이_오고_claim_이면_그_자리에서_맡는다(aside_pc):
+    boss, _, w, _ = aside_pc
+    empty = w.get("wait", timeout=0, worker="노트북").json()
+    assert empty["jobs"] == 0 and empty["ready"] == []
+    assert w.get("wait", timeout="길게").status_code == 400
+    _post(boss, BOSS, "command", _back="command", text="급한 질문", task="단순 정보 확인")
+    peek = w.get("wait", timeout=0, worker="노트북").json()
+    assert peek["jobs"] == 1 and peek["ready"][0] == {**peek["ready"][0], "kind": "command", "priority": "now", "title": "급한 질문"}
+    assert "claim=1" in peek["hint"] and Store().job(peek["ready"][0]["id"])["lease_id"] == ""   # 보기만 했다
+    got = w.get("wait", timeout=0, claim=1, worker="노트북").json()
+    assert got["jobs"] == 1 and got["claimed"][0]["original"] == "급한 질문" and got["claimed"][0]["lease_id"]
+    assert w.get("wait", timeout=0, claim=1, worker="집 PC").json() == {"jobs": 0, "claimed": [], "asking": 0}
+    # 받은 쪽 연결이 끊겨 아무 보고도 못 했다 — 임대가 끝나면 다시 나온다(일이 사라지지 않는다)
+    Store().touch_job(got["claimed"][0]["id"], lease_until="2020-01-01 00:00:00")
+    again = w.get("wait", timeout=0, claim=1, worker="집 PC").json()["claimed"]
+    assert [j["id"] for j in again] == [got["claimed"][0]["id"]] and again[0]["lease_id"] != got["claimed"][0]["lease_id"]
+    assert "집 PC" in boss.get(f"{BOSS}/part/live").text
+
+
+@pc_only
+def test_기다리던_일꾼은_명령을_몇_초_안에_받고_두_곳이_기다려도_한_곳만_받는다(aside_pc):
+    import threading
+    import time as clock
+    from fastapi.testclient import TestClient
+    boss, _, w, _ = aside_pc
+    got, took = {}, {}
+
+    def stand(name):
+        mine = Worker(TestClient(boss.app, follow_redirects=False), name=name)
+        began = clock.monotonic()
+        got[name] = mine.get("wait", timeout=8, claim=1, worker=name).json()
+        took[name] = clock.monotonic() - began
+
+    threads = [threading.Thread(target=stand, args=(n,)) for n in ("노트북", "집 PC")]
+    for t in threads:
+        t.start()
+    clock.sleep(1.0)                                              # 두 곳이 붙어서 기다리는 중
+    sent = clock.monotonic()
+    _post(boss, BOSS, "command", _back="command", text="지금 바로 해 줘", task="단순 정보 확인")
+    while not any(g.get("jobs") for g in got.values()) and clock.monotonic() - sent < 6:
+        clock.sleep(0.05)
+    delay = clock.monotonic() - sent
+    assert delay < 2.5, f"명령이 기다리던 일꾼에게 가는 데 {delay:.1f}초"       # 보낸 뒤 «가져감» 까지
+    for t in threads:
+        t.join(timeout=12)
+    winners = [n for n, g in got.items() if g["jobs"]]
+    assert len(winners) == 1 and got[winners[0]]["claimed"][0]["original"] == "지금 바로 해 줘"   # 한 곳만 받는다
+    loser = next(n for n in got if n not in winners)
+    assert got[loser]["claimed"] == [] and took[loser] >= 7                  # 못 받은 쪽은 끝까지 기다렸다
+    job = Store().job(got[winners[0]]["claimed"][0]["id"])
+    assert job["worker"] == winners[0] and job["took_at"] >= job["made_at"]
+    live = boss.get(f"{BOSS}/part/live").text
+    assert re.search(rf"{winners[0]} 가 [0-3]초 만에 가져감", live)
+
+
+@pc_only
+def test_일꾼마다_마지막_확인이_따로_남고_홈에_나란히_보인다(aside_pc):
+    from routine_hub import schedule
+    boss, _, w, _ = aside_pc
+    w.post("heartbeat", worker="노트북", interval_min=5, version="2")
+    w.post("heartbeat", worker="집 PC", interval_min=5)
+    store = Store()
+    with store._db() as db:
+        db.execute("UPDATE workers SET seen=? WHERE name='노트북'",
+                   ((schedule.now() - schedule.timedelta(minutes=3)).strftime("%Y-%m-%d %H:%M:%S"),))
+    names = {x["name"]: x for x in w.get("state").json()["aside"]["workers"]}
+    assert set(names) >= {"노트북", "집 PC"} and names["노트북"]["version"] == "2" and names["노트북"]["interval_min"] == 5
+    assert 2.5 < names["노트북"]["minutes_ago"] < 4 and names["집 PC"]["minutes_ago"] < 1
+    home = boss.get(f"{BOSS}/home").text
+    assert "마지막 확인: " in home and "집 PC 방금" in home and "노트북 3분 전" in home
+    w.post("heartbeat", worker="집 PC")                                     # 간격을 안 보내도 앞의 값이 지워지지 않는다
+    assert {x["name"]: x["interval_min"] for x in w.get("state").json()["aside"]["workers"]}["집 PC"] == 5

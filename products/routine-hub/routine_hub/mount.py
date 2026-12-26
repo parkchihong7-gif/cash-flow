@@ -13,6 +13,7 @@ Cloud Run 은 포트가 하나라 `python cli.py serve` 를 따로 띄울 수 �
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import hmac
 import html
 import json
@@ -171,6 +172,30 @@ def mount(app) -> None:
             _saved(store)
         return reply(status, json.dumps(body, ensure_ascii=False))
 
+    waiting = {"n": 0}
+
+    async def aside_wait(store: Store, query: dict) -> Response:
+        """붙어서 기다리기. 기다리는 동안 일하는 실(thread)을 잡지 않는다 — 여러 곳이 붙어 있어도 화면이 느려지지 않는다."""
+        def out(status: int, body: dict) -> Response:
+            return reply(status, json.dumps(body, ensure_ascii=False))
+        try:
+            limit = aside.wait_limit(query)
+        except aside.Oops as oops:
+            return out(oops.status, {"error": oops.error, "hint": oops.hint})
+        if waiting["n"] >= aside.WAIT_ROOM:
+            limit = 0                                          # 자리가 찼으면 기다리지 않고 지금 것만 답한다
+        waiting["n"] += 1
+        try:
+            until = time.monotonic() + limit
+            while True:
+                found = await run_in_threadpool(aside.wait_look, store, query, time.monotonic() >= until)
+                if found is not None:
+                    await run_in_threadpool(_saved, store)
+                    return out(200, found)
+                await asyncio.sleep(aside.WAIT_STEP)
+        finally:
+            waiting["n"] -= 1
+
     @app.api_route("/hook/{key}/api/{rest:path}", methods=["GET", "POST", "PATCH", "DELETE"], include_in_schema=False)
     async def aside_api(key: str, rest: str, request: Request):
         store = store_for(key)
@@ -179,6 +204,8 @@ def mount(app) -> None:
         if too_fast(key):
             return reply(429, json.dumps({"error": "요청이 너무 잦습니다(1분에 60번까지)",
                                           "hint": "일이 없을 때는 api/wait?timeout=25 로 기다리세요"}, ensure_ascii=False))
+        if request.method == "GET" and rest.strip("/") == "wait":
+            return await aside_wait(store, dict(request.query_params))
         raw = await body_of(request)
         if raw is None:
             return reply(413)

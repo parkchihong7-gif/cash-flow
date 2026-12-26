@@ -711,8 +711,9 @@ def pc_gap(store: Store) -> tuple[float | None, int]:
     """(내 PC 가 마지막으로 다녀간 지 몇 분, 다녀가는 간격 분). 한 번도 안 왔으면 None."""
     from . import schedule
     tags = store.settings()
+    told = [w["every"] for w in store.workers() if w["every"] and w["ago"] < 24 * 60]
     try:
-        every = max(1, int(tags["aside_told"] or tags["aside_interval"] or 5))
+        every = max(1, min(told) if told else int(tags["aside_interval"] or 5))
     except ValueError:
         every = 5
     try:

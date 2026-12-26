@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS member_calls(key_id INTEGER, month TEXT, n INTEGER DE
 CREATE TABLE IF NOT EXISTS secrets(provider_id INTEGER PRIMARY KEY, blob TEXT NOT NULL, saved TEXT);
 CREATE TABLE IF NOT EXISTS duty(task TEXT PRIMARY KEY, main TEXT DEFAULT '', backup TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS favorites(id INTEGER PRIMARY KEY, text TEXT NOT NULL, task TEXT DEFAULT '', created TEXT);
+CREATE TABLE IF NOT EXISTS workers(
+  name TEXT PRIMARY KEY, seen TEXT DEFAULT '', every INTEGER DEFAULT 0, version TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS gaps(
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, detail TEXT DEFAULT '', wanted TEXT DEFAULT '',
   status TEXT DEFAULT 'open', created TEXT, closed TEXT DEFAULT '');
@@ -124,6 +126,8 @@ MIGRATIONS = [
     ("pc_jobs", "outputs", "TEXT DEFAULT ''"),
     ("pc_jobs", "made", "TEXT DEFAULT ''"),
     ("pc_jobs", "tries", "INTEGER DEFAULT 0"),
+    ("pc_jobs", "made_at", "TEXT DEFAULT ''"),       # 초까지 — 만든 때와 가져간 때(몇 초 만에 가져갔나)
+    ("pc_jobs", "took_at", "TEXT DEFAULT ''"),
     # 루틴을 누가 만들었나(사장님/Aside), 어떤 Aside 규칙을 따르나, 휴지통에 든 때
     ("routines", "owner", "TEXT DEFAULT '사장님'"),
     ("routines", "rules_ref", "TEXT DEFAULT ''"),
@@ -895,10 +899,10 @@ class Store:
         with self._db() as db:
             return db.execute(
                 "INSERT INTO pc_jobs(title,body,task,provider,routine_id,created,run_id,step,so_far,kind,priority,"
-                "origin,parent_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "origin,parent_id,made_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 ((title or "PC 할 일").strip()[:200], body, task, provider, routine_id, _now(), run_id, step,
                  json.dumps(so_far or [], ensure_ascii=False), kind, "now" if priority == "now" else "normal",
-                 origin[:20000], parent_id)).lastrowid
+                 origin[:20000], parent_id, _stamp())).lastrowid
 
     def waiting_on_pc(self, routine_id: int) -> bool:
         """이 루틴이 PC 에 맡긴 일이 아직 안 돌아왔는가(되묻는 중인 것도 포함)."""
@@ -927,8 +931,9 @@ class Store:
                               "ORDER BY (priority='now') DESC, id LIMIT ?", (_stamp(), max(1, min(int(limit), 10)))).fetchall()
             for row in rows:
                 lease = _secrets.token_hex(8)
-                db.execute("UPDATE pc_jobs SET lease_id=?, lease_until=?, worker=? WHERE id=?",
-                           (lease, until, worker[:60], row["id"]))
+                db.execute("UPDATE pc_jobs SET lease_id=?, lease_until=?, worker=?, "
+                           "took_at=CASE WHEN took_at='' THEN ? ELSE took_at END WHERE id=?",
+                           (lease, until, worker[:60], _stamp(), row["id"]))
                 got.append(row["id"])
         return [self.job(i) for i in got]
 
@@ -940,6 +945,27 @@ class Store:
             with self._db() as db:
                 db.execute(f"UPDATE pc_jobs SET {', '.join(k + '=?' for k in clean)} WHERE id=?",
                            (*clean.values(), job_id))
+
+    def saw_worker(self, name: str, every: int = 0, version: str = "") -> None:
+        """일꾼(문 지기) 하나가 다녀갔다. 일꾼마다 따로 적는다 — 노트북과 집 PC 가 서로 덮어쓰지 않는다."""
+        name = (name or "").strip()[:60] or "Aside"
+        with self._db() as db:
+            db.execute("INSERT INTO workers(name,seen,every,version) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                       "seen=excluded.seen, every=CASE WHEN excluded.every>0 THEN excluded.every ELSE workers.every END, "
+                       "version=CASE WHEN excluded.version<>'' THEN excluded.version ELSE workers.version END",
+                       (name, _stamp(), max(0, int(every)), str(version)[:20]))
+            db.execute("DELETE FROM workers WHERE seen<?", (_stamp(-7 * 24 * 60),))
+
+    def workers(self) -> list[dict]:
+        """다녀간 일꾼들, 가장 최근에 온 순서. ago 는 몇 분 전인지."""
+        rows = self._rows("SELECT * FROM workers ORDER BY seen DESC")
+        now = schedule.now()
+        for row in rows:
+            try:
+                row["ago"] = max(0.0, (now - schedule.datetime.strptime(row["seen"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 60)
+            except ValueError:
+                row["ago"] = 1e9
+        return rows
 
     def asking(self) -> list[dict]:
         return self._rows("SELECT * FROM pc_jobs WHERE status='asking' ORDER BY id")

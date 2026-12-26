@@ -112,7 +112,10 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   바꾼 것은 `changes` 표 → 기록 화면 [되돌리기]. «부족한 점» 은 `gaps` 표 → 설정 고급. 명령 화면 상태는 `/part/live` 조각을 5초마다 받음.
   열쇠 새로 만들기는 `door_gen`(`mount.new_door`), 분당 60 한도는 `mount.too_fast`(메모리). 예약 때 앞 일이 기다리면 «놓침» 이 아니라 그 하나만 둠.
   **다음 세션**: Aside 가 `api/gaps` 에 올린 것을 설정 → 고급에서 보고 이 저장소를 고친다. 그림은 https 주소로만 받는다(파일 올리기 없음).
-  시험 201개(가짜 Aside 일꾼 `Worker`).
+  **대기 유지(같은 날 추가)**: 문 지기는 5분마다 시작 + 최대 4분 30초 `api/wait`(25초씩) 로 붙어 있음. `mount.aside_wait` 는 실(thread)을
+  잡지 않는 비동기 대기(0.5초마다 확인, 동시 40까지), `claim=1` 이면 그 자리에서 임대. 일꾼별 마지막 확인은 `workers` 표
+  (`store.saw_worker`), 가져간 데 걸린 시간은 `pc_jobs.made_at/took_at`. 붙어 있는 동안 Cloud Run 이 잠들지 않는다(비용 주의).
+  시험 204개(가짜 Aside 일꾼 `Worker`).
   다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
   깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.

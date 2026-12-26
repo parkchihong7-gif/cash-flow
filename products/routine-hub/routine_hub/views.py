@@ -250,6 +250,9 @@ def home(ctx: Ctx) -> str:
                    f'{close}</div>{rows}</div>')
 
     if not who.preview and not Store.server_ai():
+        seen = " · ".join(f"{e(w['name'])} {ago_word(w['ago'])}" for w in store.workers()[:4] if w["ago"] < 24 * 60)
+        if seen:
+            out.insert(0, f'<p class="small muted" id="workers" style="margin:0 2px 10px">🖥 마지막 확인: {seen}</p>')
         out.insert(0, ask_cards(ctx, "home"))
     if not who.can_manage and not who.preview and not Store.server_ai():
         out.append(my_pc_card(ctx))
@@ -823,6 +826,23 @@ def provider_list(ctx: Ctx) -> str:
 ASIDE_EVERY = ("1", "2", "5", "10", "30")
 
 
+def ago_word(minutes: float) -> str:
+    if minutes < 1.5:
+        return "방금"
+    return f"{minutes:.0f}분 전" if minutes < 90 else f"{minutes / 60:.0f}시간 전"
+
+
+def took_word(j: dict) -> str:
+    """시킨 뒤 Aside 가 가져갈 때까지 걸린 시간."""
+    try:
+        gap = (schedule.datetime.strptime(j["took_at"], "%Y-%m-%d %H:%M:%S")
+               - schedule.datetime.strptime(j["made_at"], "%Y-%m-%d %H:%M:%S")).total_seconds()
+    except (ValueError, TypeError):
+        return ""
+    who = f"{j['worker']} 가 " if j["worker"] else ""
+    return f" · {who}{gap:.0f}초 만에 가져감" if gap < 120 else f" · {who}{gap / 60:.0f}분 만에 가져감"
+
+
 def job_word(j: dict) -> tuple[str, str]:
     """맡긴 일 한 줄의 상태: (색, 글)."""
     if j["status"] == "done":
@@ -889,7 +909,7 @@ def live(ctx: Ctx) -> str:
         elif j["status"] == "failed" and j["result"]:
             extra = f'<br><span class="small muted">까닭: {e(j["result"][:160])}</span>'
         rows += (f'<div class="row" style="padding:6px 0;align-items:flex-start"><span class="grow small" style="overflow-wrap:anywhere">'
-                 f'<b>{e(j["title"][:80])}</b><br><span class="muted">{e(j["provider"])} · {e(j["created"][5:])}</span>{extra}</span>'
+                 f'<b>{e(j["title"][:80])}</b><br><span class="muted">{e(j["provider"])} · {e(j["created"][5:])}{e(took_word(j))}</span>{extra}</span>'
                  f'<span class="badge {jt}">{e(word)}</span></div>')
     head = f'Aside 에게 맡긴 일 — 기다리는 일 {waiting}건' if waiting else "Aside 에게 맡긴 일"
     alert = (f'<p class="banner bad" role="alert" style="margin:8px 0">🖥 {e(text)}</p>' if tone == "bad" and waiting else

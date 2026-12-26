@@ -22,7 +22,9 @@ from .tasks import ALWAYS_REVIEW, STEP_NAMES, TASK_NAMES, TASKS, WATCH
 VERSION = "1.0"
 MAX_STEPS = 3
 RATE_PER_MINUTE = 60
-WAIT_MAX = 25
+WAIT_MAX = 25            # 초. 서버 요청 제한(300초)보다 한참 짧게
+WAIT_STEP = 0.5          # 초. 일이 생기면 이 안에 알아챈다
+WAIT_ROOM = 40           # 한꺼번에 붙어 기다릴 수 있는 연결 수(넘으면 기다리지 않고 바로 답한다)
 
 #: 업무 이름의 다른 말. Aside 가 «작성» 이라고 보내도 «글쓰기» 로 알아듣는다.
 SYNONYMS = {
@@ -196,10 +198,11 @@ def _say(store: Store, what: str) -> None:
     store.add_run(f"Aside 가 함 — {what}"[:300], source="Aside", status="ok", note="Aside 전용 문으로 바꿈")
 
 
-def _seen(store: Store, worker: str = "") -> None:
+def _seen(store: Store, worker: str = "", every: int = 0, version: str = "") -> None:
     store.set_setting("pc_seen", schedule.now().strftime("%Y-%m-%d %H:%M"))
     if worker:
         store.set_setting("aside_worker", worker[:60])
+    store.saw_worker(worker, every, version)
 
 
 # ════════════════════════════════════════════════ 설명서
@@ -229,7 +232,9 @@ ENDPOINTS = [
     ("POST", "api/command", "화면 명령과 같은 길로 일 하나 넣기", {"text": "…", "task": "요약", "priority": "normal"}, {"job": 13}),
     ("POST", "api/heartbeat", "나 살아 있음 — 몇 분마다 오는지 알림", {"worker": "aside-pc", "interval_min": 5, "version": "1"},
      {"ok": True}),
-    ("GET", "api/wait", "긴 대기 — 일이 생기면 곧바로, 없으면 timeout(최대 25초) 뒤 빈 답", "?timeout=25", {"jobs": 0}),
+    ("GET", "api/wait", "붙어서 기다리기 — 일이 생기면 1초 안에 답하고(요약 포함), 없으면 timeout(최대 25초) 뒤 빈 답. "
+                        "claim=1 이면 그 자리에서 맡아 일 전체를 돌려줌", "?timeout=25&claim=1&worker=aside-pc",
+     {"jobs": 1, "claimed": [{"id": 12, "kind": "command", "lease_id": "…"}]}),
     ("GET", "api/gaps", "올려 둔 «부족한 점»", None, {"gaps": []}),
     ("POST", "api/gaps", "대시보드에 없는 기능 알리기", {"title": "…", "detail": "…", "wanted": "…"}, {"gap": 3}),
 ]
@@ -244,7 +249,9 @@ WORKER = """문 지기가 매번 따를 순서 (v{version})
    - task: «account» 계정으로 «instructions» 대로 합니다.
 3. 오래 걸리면 5분마다 POST api/jobs/<id>/progress 를 보냅니다(임대 15분이 늘어납니다).
 4. 끝나면 done, 못 하면 failed(다시 해 볼 만하면 retryable: true), 물어야 하면 needs_input 을 보냅니다.
-5. 일이 더 없으면 GET api/wait?timeout=25 로 몇 번 기다려 새 명령을 곧바로 받습니다. 그래도 없으면 끝냅니다.
+5. 일이 더 없으면 GET api/wait?timeout=25&claim=1&worker=<내 이름> 을 되풀이해 붙어서 기다립니다(시작한 뒤 4분 30초까지).
+   답의 claimed 에 일이 있으면 2번처럼 합니다. 연결이 끊기면 그냥 다시 부릅니다 — 받은 일은 15분 뒤 다시 나오니 사라지지 않습니다.
+   매번 같은 worker 이름을 쓰세요(PC 마다 다른 이름). 시작할 때 POST api/heartbeat 로 worker 와 interval_min 을 한 번 보냅니다.
 6. 대시보드에 없는 기능이 필요했다면 POST api/gaps 로 남깁니다.
 지킬 것: 이 문에 없는 일은 하지 않습니다. 승인은 사람이 합니다. 글은 지어낸 사실 없이, 모르면 모른다고 씁니다.
 열쇠가 든 주소를 결과·기록·다른 곳에 적지 않습니다."""
@@ -283,7 +290,9 @@ def state(store: Store) -> dict:
     return {
         "now": _stamp(),
         "aside": {"last_seen": tags["pc_seen"] or None, "interval_min": every, "worker": tags["aside_worker"],
-                  "version": tags["aside_version"], "late": gap is None or gap > every * 3 + 1},
+                  "late": gap is None or gap > every * 3 + 1,
+                  "workers": [{"name": w["name"], "last_seen": w["seen"], "minutes_ago": round(w["ago"], 1),
+                               "interval_min": w["every"] or None, "version": w["version"]} for w in store.workers()]},
         "waiting_jobs": len(store.pc_jobs()), "asking": len(store.asking()),
         "approvals_waiting": len(store.approvals("draft")), "publish_left_today": store.publish_left_today(),
         "routines": [routine_out(store, r) for r in store.routines() if not r["example"]],
@@ -511,19 +520,48 @@ def command(store: Store, data: dict) -> tuple[int, dict]:
     return 201, {"status": out["status"], "job": out.get("job"), "run_id": out["run_id"], "message": out["message"]}
 
 
-def wait(store_of, query: dict) -> tuple[int, dict]:
+def wait_limit(query: dict) -> float:
     try:
-        limit = max(0.0, min(float(query.get("timeout") or WAIT_MAX), WAIT_MAX))
+        return max(0.0, min(float(query.get("timeout") or WAIT_MAX), WAIT_MAX))
     except ValueError:
         raise Oops(400, "timeout 은 숫자(초)입니다", "예: api/wait?timeout=25") from None
-    until = time.monotonic() + limit
+
+
+def wait_look(store: Store, query: dict, last: bool = False) -> dict | None:
+    """긴 대기의 한 번 들여다보기. 일이 있으면(또는 마지막이면) 답을, 아니면 None.
+
+    답에는 가져갈 일의 요약이 실린다. `claim=1` 이면 그 자리에서 맡아(15분 임대) 일 전체를 돌려준다 —
+    두 곳이 함께 기다려도 일 하나는 한 곳만 받는다. 받은 쪽 연결이 끊기면 임대가 끝난 뒤 다시 나온다.
+    """
+    free = store.free_jobs()
+    if not free and not last:
+        return None
+    worker = str(query.get("worker") or "")
+    if str(query.get("claim") or "") in ("1", "true"):
+        try:
+            limit = int(query.get("limit") or 3)
+        except ValueError:
+            limit = 3
+        got = store.claim_jobs(limit, worker) if free else []
+        if not got and not last:
+            return None                                   # 다른 일꾼이 먼저 가져갔다 — 계속 기다린다
+        _seen(store, worker)
+        return {"jobs": len(got), "claimed": [job_out(store, j) for j in got], "asking": len(store.asking())}
+    _seen(store, worker)
+    return {"jobs": len(free),
+            "ready": [{"id": j["id"], "kind": j["kind"], "priority": j["priority"], "title": j["title"], "task": j["task"]}
+                      for j in free[:5]],
+            "hint": "GET api/jobs?claim=1 로 가져가세요(또는 api/wait?claim=1 이면 기다리다 바로 받습니다)" if free else ""}
+
+
+def wait(store: Store, query: dict) -> tuple[int, dict]:
+    """붙어서 기다리기(문지기가 안 돌려줄 때 쓰는 단순한 판 — 실서버는 mount 가 실 하나를 잡지 않고 돌린다)."""
+    until = time.monotonic() + wait_limit(query)
     while True:
-        store = store_of()
-        ready = len(store.free_jobs())
-        if ready or time.monotonic() >= until:
-            _seen(store)
-            return 200, {"jobs": ready, "hint": "jobs 가 1 이상이면 GET api/jobs?claim=1 로 가져가세요" if ready else ""}
-        time.sleep(1)
+        out = wait_look(store, query, last=time.monotonic() >= until)
+        if out is not None:
+            return 200, out
+        time.sleep(WAIT_STEP)
 
 
 def handle(store: Store, method: str, path: str, data: dict | None = None, query: dict | None = None) -> tuple[int, dict]:
@@ -547,19 +585,15 @@ def handle(store: Store, method: str, path: str, data: dict | None = None, query
         if head == "command" and method == "POST":
             return command(store, data)
         if head == "heartbeat" and method == "POST":
-            _seen(store, str(data.get("worker") or ""))
             try:
                 every = int(data.get("interval_min") or 0)
             except (TypeError, ValueError):
                 raise Oops(400, "interval_min 은 숫자(분)입니다", '예: {"worker": "aside-pc", "interval_min": 5}') from None
-            if every > 0:
-                store.set_setting("aside_told", str(min(every, 24 * 60)))
-            if data.get("version"):
-                store.set_setting("aside_version", str(data["version"])[:20])
+            _seen(store, str(data.get("worker") or ""), min(max(every, 0), 24 * 60), str(data.get("version") or ""))
             return 200, {"ok": True, "now": _stamp(), "manifest_version": VERSION,
                          "recommended_interval_min": int(store.settings()["aside_interval"] or 5)}
         if head == "wait" and method == "GET":
-            return wait(lambda: store, query)
+            return wait(store, query)
         if head == "gaps":
             if method == "GET":
                 return 200, {"gaps": store.gaps(only_open=False)}
