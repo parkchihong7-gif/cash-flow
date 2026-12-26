@@ -121,6 +121,31 @@ def _fresh(store: Store) -> Store:
     return Store(store.path, pool=store.pool, member=store.member)
 
 
+def take_duty(store: Store, name: str, tasks: list[str], *, strong: bool) -> str:
+    """새로 연결한 AI 가 고른 일의 담당을 넘겨받는다. 무엇을 넘겨받았는지 한 줄을 돌려준다.
+
+    * 그 일의 담당이 비었거나, 예시이거나, 일할 수 없는(키 없는) AI 면 — 언제나 넘겨받는다.
+    * 이미 잘 도는 진짜 AI 가 맡고 있으면 — 새 AI 의 연결이 확인됐을 때(`strong`)만 넘겨받고,
+      앞의 AI 는 «막히면 넘길 AI» 로 남긴다. 키가 틀린 새 AI 가 잘 돌던 일을 끊지 않게.
+    """
+    rows = {p["name"]: p for p in store.providers(only_enabled=True)}
+    saved = store.duty()
+
+    def solid(other: str) -> bool:
+        row = rows.get(other)
+        return bool(row and other != name and not row["example"] and store.can_work(row))
+
+    taken = []
+    for task in tasks:
+        main, backup = saved.get(task, ("", ""))
+        main = main or next((n for n in store.assignments().get(task, []) if n != name), "")
+        if solid(main) and not strong:
+            continue
+        store.set_duty(task, name, main if solid(main) else (backup if solid(backup) else ""))
+        taken.append(task)
+    return f" · 맡은 일: {', '.join(taken)}" if taken else ""
+
+
 def act(who: Who, store: Store, action: str, form: dict, customers: list | None = None) -> str:
     """버튼 하나. 'saved=…' 이나 'error=…' 를 돌려준다."""
     if action not in CLIENT_ACTIONS and not who.can_manage:
@@ -246,6 +271,8 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
         key = str(form.get("key") or "").strip()
         if how == "api" and not key:
             raise StoreError("키를 붙여 넣어 주세요")
+        if _on(form.get("clear_examples")):
+            store.clear_examples()                       # 예시 «Gemini» 와 진짜 «Gemini 2» 가 섞이지 않게
         name = (str(form.get("name") or "").strip() if brand.key == "other" else "") or brand.name
         taken = {p["name"] for p in store.providers()}
         base, n = name, 2
@@ -256,14 +283,27 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
                                  base_url=brand.base_url, brand=brand.key, link=brand.link)
         if how == "pc":
             runner.check_provider(store, pid)
-            return f"saved={name} 을(를) 연결했습니다. [열기] 로 그 AI 를 엽니다"
+            took = take_duty(store, name, tasks, strong=False)
+            return f"saved={name} 을(를) 연결했습니다. [열기] 로 그 AI 를 엽니다{took}"
         try:
             store.set_provider_key(pid, key)
         except StoreError:
             store.delete_provider(pid)                   # 키를 못 넣었으면 반쪽짜리 카드를 남기지 않는다
             raise
         out = runner.check_provider(store, pid)
-        return ("saved=" if out["ok"] else "error=저장은 했습니다. 다만 ") + out["message"]
+        took = take_duty(store, name, tasks, strong=out["ok"])
+        if out["ok"]:
+            return f"saved={out['message']}{took}"
+        return f"saved={name} 의 키를 저장했습니다{took}\nwarn=연결 확인 실패 — {out['message']}"
+    if action == "provider_key":
+        pid = _id(form)
+        store.set_provider_key(pid, str(form.get("key") or ""))
+        row = store.provider(pid)
+        out = runner.check_provider(store, pid)
+        took = take_duty(store, row["name"], row["task_list"], strong=out["ok"])
+        if out["ok"]:
+            return f"saved={out['message']}{took}"
+        return f"saved={row['name']} 의 키를 저장했습니다{took}\nwarn=연결 확인 실패 — {out['message']}"
     if action == "provider_check":
         out = runner.check_provider(store, _id(form))
         return ("saved=" if out["ok"] else "error=") + out["message"]
@@ -283,7 +323,9 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
         if key:
             store.set_provider_key(pid, key)
             out = runner.check_provider(store, pid)
-            return ("saved=저장했습니다. " if out["ok"] else "error=저장은 했습니다. 다만 ") + out["message"]
+            if out["ok"]:
+                return "saved=저장했습니다. " + out["message"]
+            return "saved=저장했습니다\nwarn=연결 확인 실패 — " + out["message"]
         return "saved=저장했습니다"
     if action == "duty":
         names = {p["name"] for p in store.providers()}
@@ -361,8 +403,10 @@ def register(app) -> None:
         proto = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip()
         return f"{proto}://{host}" if host else ""
 
-    def context(who: Who, base: str, is_door: bool, ok: str = "", err: str = "", root: str = "") -> views.Ctx:
-        ctx = views.Ctx(who=who, store=space.open_store(who), base=base, door=is_door, ok=ok[:600], err=err[:600])
+    def context(who: Who, base: str, is_door: bool, ok: str = "", err: str = "", root: str = "",
+                warn: str = "") -> views.Ctx:
+        ctx = views.Ctx(who=who, store=space.open_store(who), base=base, door=is_door, ok=ok[:600], err=err[:600],
+                        warn=warn[:600])
         if who.can_manage:
             ctx.customers = customers_of(db_path(), who)
         if is_door:
@@ -379,20 +423,24 @@ def register(app) -> None:
                             ("파일 위치", f"/apps/{PROGRAM}/admin/t/files?stay=1")]
         return ctx
 
-    def page(who: Who, base: str, is_door: bool, name: str, ok: str, err: str, root: str = "") -> Response:
+    def page(who: Who, base: str, is_door: bool, name: str, ok: str, err: str, root: str = "",
+             warn: str = "") -> Response:
         if name not in views.PAGES or (name in views.MANAGE_ONLY and not who.can_manage):
             return RedirectResponse(f"{base}/home", status_code=303)
-        ctx = context(who, base, is_door, ok, err, root)
+        ctx = context(who, base, is_door, ok, err, root, warn)
         return HTMLResponse(views.layout(ctx, name, views.PAGES[name](ctx)), headers=NO_STORE)
 
     def do(who: Who, base: str, action: str, form: dict) -> Response:
         store = space.open_store(who)
         message = act(who, store, action, form, customers_of(db_path(), who))
+        message, _, warn = message.partition("\nwarn=")
         kind, _, text = message.partition("=")
         back = str(form.get("_back") or "home").split("#")[0]
         back = back if back in views.PAGES else "home"
-        return RedirectResponse(f"{base}/{back}?{'ok' if kind == 'saved' else 'err'}={quote(text[:500])}",
-                                status_code=303)
+        where = f"{base}/{back}?{'ok' if kind == 'saved' else 'err'}={quote(text[:500])}"
+        if warn:
+            where += f"&warn={quote(warn[:500])}"
+        return RedirectResponse(where, status_code=303)
 
     def asset(name: str) -> Response:
         if name == "app.css":
@@ -428,8 +476,8 @@ def register(app) -> None:
         return await run_in_threadpool(do, owner(request), OWNER_BASE, action, form)
 
     @app.get(OWNER_BASE + "/{name}", include_in_schema=False)
-    def owner_page(request: Request, name: str, ok: str = "", err: str = ""):
-        return page(owner(request), OWNER_BASE, False, name, ok, err, root_of(request))
+    def owner_page(request: Request, name: str, ok: str = "", err: str = "", warn: str = ""):
+        return page(owner(request), OWNER_BASE, False, name, ok, err, root_of(request), warn)
 
     # ── 운영자·고객 (문에서 키로 들어온 사람)
     def to_door() -> Response:
@@ -454,9 +502,9 @@ def register(app) -> None:
         return await run_in_threadpool(do, who, DOOR_BASE, action, form)
 
     @app.get(DOOR_BASE + "/{name}", include_in_schema=False)
-    def door_page(request: Request, name: str, ok: str = "", err: str = ""):
+    def door_page(request: Request, name: str, ok: str = "", err: str = "", warn: str = ""):
         try:
             who = door(request)
         except Denied:
             return to_door()
-        return page(who, DOOR_BASE, True, name, ok, err)
+        return page(who, DOOR_BASE, True, name, ok, err, "", warn)

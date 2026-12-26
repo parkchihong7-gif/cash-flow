@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 import html
+import re
 import json
 from dataclasses import dataclass, field
 
-from . import schedule, vault
+from . import keep, schedule, vault
 from .catalog import BRANDS, SAY_TO_CLAUDE, TASK_ICON, TEMPLATES, WHEN, brand_of, task_chip
 from .space import CLIENT, OWNER, Who
 from .store import APPROVAL_STATUS, MEMBER_PRESETS, RUN_STATUS, USAGE_PRESETS, Store
@@ -28,6 +29,7 @@ class Ctx:
     door: bool = False
     ok: str = ""
     err: str = ""
+    warn: str = ""                                    # 저장은 됐는데 따로 알릴 것(연결 확인 실패 등)
     customers: list = field(default_factory=list)     # [(1차키 번호, 이름)] — 내가 키를 준 사람들
     doors: dict = field(default_factory=dict)         # 사장님만: {"mcp": 주소, "hook": 주소}
     keys_url: str = ""                                # 고객에게 키 주는 화면
@@ -141,6 +143,8 @@ def layout(ctx: Ctx, page: str, inner: str) -> str:
         banners.append(f'<div class="banner bad" role="alert">⚠ {e(ctx.err)}</div>')
     if ctx.ok:
         banners.append(f'<div class="banner ok" role="status">✓ {e(ctx.ok)}</div>')
+    if ctx.warn:
+        banners.append(f'<div class="banner warn" role="status">! {e(ctx.warn)}</div>')
     return (
         '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">'
@@ -479,11 +483,50 @@ def records(ctx: Ctx) -> str:
 def provider_state(p: dict) -> tuple[str, str]:
     if not p["enabled"]:
         return "", "꺼둠"
-    if p["status"] in ("ok", "pc"):
+    if p["connect"] == "pc":
+        return "", "내 PC 에서 대신 함"
+    if p["status"] == "ok":
         return "ok", "연결됨"
-    if p["status"] == "failed" or (p["connect"] == "api" and not p["has_key"] and not p["env_key"]):
-        return "bad", "미연결"
-    return "warn", "확인 필요"
+    if not p["has_key"] and not p["env_key"]:
+        return "bad", "키 없음"
+    if p["status"] == "failed":
+        return "bad", fail_word(p["status_note"])
+    if p["status"] == "nomodel":
+        return "warn", "모델을 골라야 합니다"
+    return "warn", "확인 필요 — [연결 확인] 을 눌러 주세요"
+
+
+def fail_word(note: str) -> str:
+    """연결이 왜 안 됐는지 상태 줄에 쓸 짧은 말. 예: «키 오류(400)»."""
+    found = re.search(r"\((\d{3})\)", note or "")
+    code = f"({found.group(1)})" if found else ""
+    if "키가 맞지" in note:
+        return f"키 오류{code}"
+    if "모델 이름" in note:
+        return f"모델·주소 오류{code}"
+    if "한도" in note:
+        return f"한도 초과{code}"
+    return f"연결 실패{code}"
+
+
+def key_form(ctx: Ctx, p: dict) -> str:
+    """키가 없거나 틀린 카드에 바로 보이는 칸. 붙여 넣고 누르면 저장하고 곧바로 연결을 확인한다."""
+    if p["connect"] != "api" or not p["enabled"]:
+        return ""
+    no_key = not p["has_key"] and not p["env_key"]
+    wrong = p["status"] == "failed" and "키가 맞지" in (p["status_note"] or "")
+    if not (no_key or wrong):
+        return ""
+    if not vault.ready():
+        return f'<p class="banner warn">{e(vault.why_not())}</p>'
+    label = "키 넣기" if no_key else "키 다시 넣기"
+    guide = brand_of(p).key_help
+    inner = (f'<input type="hidden" name="id" value="{p["id"]}">'
+             f'<input type="password" name="key" required autocomplete="off" class="grow" style="min-width:180px" '
+             f'placeholder="{e(p["name"])} 의 키를 여기에 붙여 넣으세요" aria-label="{e(p["name"])} 키">'
+             f'<button class="btn primary">{label}</button>')
+    return (form(ctx, "provider_key", "connect", f'<div class="row">{inner}</div>')
+            + (f'<p class="help">{e(guide)}</p>' if guide else ""))
 
 
 def provider_card(ctx: Ctx, p: dict) -> str:
@@ -496,10 +539,13 @@ def provider_card(ctx: Ctx, p: dict) -> str:
         '<span class="small muted">맡은 일이 없습니다</span>'
     link = p["link"] or brand.link
     hid = f'<input type="hidden" name="id" value="{p["id"]}">'
-    buttons = (f'<a class="btn" href="{e(link)}" target="_blank" rel="noopener noreferrer">열기 ↗</a>' if link else "") + \
-        form(ctx, "provider_check", "connect", f'{hid}<button class="btn">연결 확인</button>', 'class="inline"')
+    buttons = f'<a class="btn" href="{e(link)}" target="_blank" rel="noopener noreferrer">열기 ↗</a>' if link else ""
+    if p["connect"] != "pc":                              # 구독 계정은 서버가 확인할 길이 없다 — 누를 것을 두지 않는다
+        buttons += form(ctx, "provider_check", "connect", f'{hid}<button class="btn">연결 확인</button>', 'class="inline"')
     if p["connect"] == "pc":
-        honest = ('<p class="help">구독 계정은 그 회사가 남은 한도를 알려 주지 않습니다. 여기 숫자는 <b>이 프로그램이 센 횟수</b>입니다.</p>')
+        honest = ('<p class="help"><b>이 AI 는 내 PC 의 Aside 가 대신 합니다.</b> 구독 계정은 이 화면에서 연결을 확인할 수 없습니다. '
+                  '확인하려면 Aside 에서 루틴을 한 번 돌려 보세요 — 결과가 실행 기록에 남으면 된 것입니다. '
+                  '아래 숫자는 <b>이 프로그램이 센 횟수</b>입니다.</p>')
     elif p["quota_seen"]:
         honest = (f'<p class="help">공급사가 알려 준 값: <b>{e(p["quota_seen"])}</b> ({e(p["quota_at"])}) '
                   f'{tip("그 회사가 응답에 실어 준 «분 단위 요청 한도» 입니다. 요금제 잔량과는 다를 수 있습니다.")}</p>')
@@ -538,6 +584,7 @@ def provider_card(ctx: Ctx, p: dict) -> str:
              + form(ctx, "provider_delete", "connect",
                     f'{hid}<button class="btn sm danger" data-twice="정말 지울까요?">지우기</button>', 'class="inline"'))
     trouble = '<p class="help">%s</p>' % e(p["status_note"]) if p["status_note"] and tone != "ok" else ""
+    trouble += key_form(ctx, p)
     return (
         f'<div class="card"><div class="row">{logo(p)}<div class="grow"><b style="font-size:17px">{e(p["name"])}</b> '
         f'{EXAMPLE_TAG if p["example"] else ""}<br>'
@@ -560,6 +607,11 @@ def add_wizard(ctx: Ctx) -> str:
     tasks = "".join(f'<label><input class="pick" type="checkbox" name="task_{e(t)}" value="1" data-task="{e(t)}">'
                     f'<span class="chip">{e(task_chip(t))}</span></label>' for t in TASK_NAMES)
     lock = "" if vault.ready() else f'<p class="banner warn">{e(vault.why_not())}</p>'
+    fresh = ""
+    if any(p["example"] for p in ctx.store.providers()):
+        fresh = ('<label class="row" style="margin-top:14px;gap:8px"><input type="checkbox" name="clear_examples" value="1" checked>'
+                 '<span><b>예시 지우고 시작할까요?</b> <span class="small muted">구경용으로 넣어 둔 예시 AI·루틴·기록을 지웁니다. '
+                 '이름이 같은 예시와 헷갈리지 않습니다.</span></span></label>')
     inner = (
         '<div class="wizdots"><i></i><i></i><i></i></div>'
         '<div data-step><h3>① 어떤 AI 인가요</h3>'
@@ -578,7 +630,7 @@ def add_wizard(ctx: Ctx) -> str:
         '<div class="row end" style="margin-top:14px"><button type="button" class="btn" data-prev>이전</button>'
         '<button type="button" class="btn primary" data-next>다음</button></div></div>'
         '<div data-step><h3>③ 어떤 일을 시킬까요</h3><p class="help">잘하는 일을 미리 골라 두었습니다. 바꿔도 됩니다.</p>'
-        f'<div class="chips">{tasks}</div>'
+        f'<div class="chips">{tasks}</div>{fresh}'
         '<div class="row end" style="margin-top:14px"><button type="button" class="btn" data-prev>이전</button>'
         '<button class="btn primary big">연결하기</button></div></div>')
     wizard = form(ctx, "provider_add", "connect", inner, 'id="addai" class="wiz"')
@@ -587,12 +639,12 @@ def add_wizard(ctx: Ctx) -> str:
 
 def duty_card(ctx: Ctx) -> str:
     store = ctx.store
-    names = [p["name"] for p in store.providers(only_enabled=True)]
+    names = [p["name"] for p in store.candidates()]        # 진짜 AI 가 있으면 예시는 후보에 없다
     saved = store.duty()
     rows = ""
     for task in TASK_NAMES:
         main, backup = saved.get(task, ("", ""))
-        main = main or store.pick(task)
+        main = main if main in names else store.pick(task)
 
         def opts(current: str) -> str:
             return '<option value="">(없음)</option>' + "".join(
@@ -702,7 +754,10 @@ def settings(ctx: Ctx) -> str:
                         '<p class="help">봇에게 /start 를 보내고 «지금 깨우기» 를 누르면 대화방 번호를 알려 줍니다. '
                         '봇 토큰은 서버 환경변수 <code>TELEGRAM_BOT_TOKEN</code> 에 넣습니다.</p>')
                  + form(ctx, "tick", "settings", '<button class="btn">지금 깨우기</button>')
-                 + f'<p class="help">AI 키 금고: {"준비됨" if vault.ready() else e(vault.why_not())}</p>')
+                 + f'<p class="help">AI 키 금고: {"준비됨" if vault.ready() else e(vault.why_not())}</p>'
+                 + f'<p class="help"><span class="dot {keep.state()[0]}"></span> 장부·키 보관: {e(keep.state()[1])} '
+                 + tip("서버는 쉬었다 깨어날 때 디스크가 비워집니다. 그래서 장부(화면에서 넣은 키 포함)를 바뀔 때마다 "
+                       "버킷에 올려 두고, 켜질 때 받아 옵니다.") + '</p>')
     if adv or extra:
         out.append(f'<div class="card"><details><summary>고급 {"(사장님 전용)" if who.role == OWNER else ""}</summary>'
                    f'<div class="row" style="margin-top:8px">{adv}</div>{extra}</details></div>')

@@ -87,7 +87,7 @@ def _key(provider: dict) -> str:
     name = (provider.get("env_key") or "").strip()
     value = os.environ.get(name, "").strip() if name else ""
     if not value:
-        raise EngineError("키가 아직 없습니다. 연결 화면에서 이 AI 의 키를 넣어 주세요", "setup")
+        raise EngineError("키가 아직 없습니다. 연결 화면의 이 AI 카드에서 [키 넣기] 를 눌러 주세요", "setup")
     return value
 
 
@@ -129,7 +129,8 @@ def _fail(status: int, text: str, key: str) -> EngineError:
     except (ValueError, AttributeError):
         detail = text[:200]
     detail = str(detail or "").replace(key, "***")[:200]
-    if status in (401, 403):
+    bad_key = status == 400 and "api key" in text.lower().replace("_", " ")   # 구글은 틀린 키에 400 을 준다
+    if status in (401, 403) or bad_key:
         return EngineError(f"키가 맞지 않거나 권한이 없습니다 ({status}) {detail}", "setup")
     if status == 404:
         return EngineError(f"모델 이름이나 주소가 틀렸습니다 (404) {detail}", "setup")

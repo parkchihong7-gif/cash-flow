@@ -25,6 +25,20 @@ NAME = "routine-hub/hub.db"
 _PLACEHOLDERS = {"", "your_bucket", "your-bucket", "your_bucket_name"}
 _lock = threading.Lock()
 _last: dict[str, str] = {}          # 장부 경로 → 마지막으로 올린(받은) 판의 지문
+_state = {"saved": "", "error": ""}  # 설정 화면에 보일 것: 마지막으로 올린 때, 마지막 실패 까닭
+
+
+def state() -> tuple[str, str]:
+    """(색, 한 줄). 화면에서 넣은 키와 장부가 서버를 다시 띄워도 남는지 사장님이 눈으로 보게."""
+    if not bucket_name():
+        return "", "이 PC 의 파일에 보관합니다"
+    if _client() is None:
+        return "bad", "버킷에 닿지 못했습니다. 서버를 다시 띄우면 장부와 키가 사라집니다"
+    if _state["error"]:
+        return "bad", "버킷에 올리지 못했습니다: " + _state["error"]
+    if _state["saved"]:
+        return "ok", f"버킷에 보관 중 (마지막으로 올린 때 {_state['saved']})"
+    return "ok", "버킷에 보관 중 (켜진 뒤 바뀐 것이 아직 없습니다)"
 
 
 def bucket_name() -> str:
@@ -153,9 +167,12 @@ def save(path: Path | None = None, client=None) -> bool:
                 return False
             blob.upload_from_filename(str(copy))
             _last[str(source)] = mark
+            from .schedule import now
+            _state.update(saved=now().strftime("%m-%d %H:%M"), error="")
             return True
         except Exception as exc:
             print(f"[routine-hub] 장부를 버킷에 올리지 못했습니다: {exc}")
+            _state["error"] = type(exc).__name__
             return False
         finally:
             copy.unlink(missing_ok=True)

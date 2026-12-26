@@ -1786,3 +1786,187 @@ def test_서버의_파이썬_3_11_에서도_읽힌다():
     code = "import sys, ast\nfor f in sys.argv[1:]:\n    ast.parse(open(f, encoding='utf-8').read(), f)\n"
     done = subprocess.run([old, "-c", code, *files], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-600:]
+
+
+# ───────────────────────────────────────────── 새로 연결한 AI 가 일을 받는다 (예시에 밀리지 않는다)
+def _ai_names(fake) -> list[str]:
+    """가짜 AI 서버가 받은 요청이 어느 회사로 갔는지."""
+    out = []
+    for _, url, _, _ in fake.calls:
+        out.append("gemini" if "generateContent" in url else "claude" if "/v1/messages" in url else "other")
+    return out
+
+
+def test_예시와_새_AI_가_같은_일을_맡으면_새_AI_가_불린다(home):
+    store = Store()
+    seed(store)
+    examples = [p for p in store.providers() if p["example"]]
+    assert examples and any("글쓰기" in p["task_list"] for p in examples)      # 예시가 먼저 등록돼 글쓰기를 맡고 있다
+
+    pid = store.add_provider("Gemini 2", model="g-1", tasks="글쓰기, 요약", brand="gemini")
+    store.set_provider_key(pid, REAL_LOOKING)
+    assert store.pick("글쓰기") == "Gemini 2" and store.pick("요약") == "Gemini 2"
+    assert all(not p["example"] for p in store.candidates())                 # 진짜가 있으면 예시는 후보가 아니다
+
+    fake = Fake()
+    out = runner.run_command(store, "소개 글 써 줘", "글쓰기", transport=fake)
+    assert out["status"] in ("ok", "review") and out["provider"] == "Gemini 2", out
+    assert _ai_names(fake) == ["gemini"]                                     # 예시 AI 쪽으로는 한 번도 가지 않았다
+    assert store.runs()[0]["provider"] == "Gemini 2"
+
+
+def test_키_없는_AI_보다_키_있는_AI_가_먼저다(home):
+    store = Store()
+    store.add_provider("먼저 온 AI", model="m-1", tasks="요약", api_kind="openai", base_url="https://first.example/v1")
+    late = store.add_provider("Gemini", model="g-1", tasks="요약", brand="gemini")
+    assert store.pick("요약") == "먼저 온 AI"                                # 둘 다 키가 없으면 등록 순서
+    store.set_provider_key(late, REAL_LOOKING)
+    assert store.pick("요약") == "Gemini"                                    # 키가 들어오면 그쪽이 먼저
+    fake = Fake()
+    assert runner.run_command(store, "줄여 줘", "요약", transport=fake)["provider"] == "Gemini"
+    assert all("first.example" not in url for _, url, _, _ in fake.calls)
+
+
+def test_예시에_키를_넣으면_더는_예시가_아니다(home):
+    store = Store()
+    seed(store)
+    ex = next(p for p in store.providers() if p["example"] and p["connect"] == "api")
+    store.set_provider_key(ex["id"], REAL_LOOKING)
+    assert not store.provider(ex["id"])["example"]
+    store.clear_examples()
+    assert store.provider(ex["id"])["has_key"]                               # [예시 지우기] 에 같이 지워지지 않는다
+
+
+def test_마법사로_추가하면_고른_일의_담당을_넘겨받는다(site):
+    boss, _, _ = site
+    boss.get(f"{BOSS}/connect")                                              # 처음 열면 예시가 들어간다
+    store = Store()
+    assert any(p["example"] for p in store.providers())
+    page = boss.get(f"{BOSS}/connect").text
+    assert "예시 지우고 시작할까요?" in page
+
+    # 예시를 남겨 둔 채 추가 — 그래도 새 AI 가 담당이 된다
+    r = _post(boss, BOSS, "provider_add", _back="connect", brand="gemini", how="api", key=REAL_LOOKING,
+              **{"task_글쓰기": "1", "task_요약": "1"})
+    assert "ok=" in r.headers["location"] and "err=" not in r.headers["location"]
+    store = Store()
+    new = next(p for p in store.providers() if not p["example"])
+    assert store.duty()["글쓰기"][0] == new["name"] and store.pick("요약") == new["name"]
+    card = boss.get(f"{BOSS}/connect").text
+    assert "맡은 일" in boss.get(r.headers["location"]).text
+
+    # 명령은 새 AI 로 간다
+    fake = Fake()
+    engines_http = engines._http
+    try:
+        engines._http = fake
+        _post(boss, BOSS, "command", _back="command", text="소개 글", task="글쓰기")
+    finally:
+        engines._http = engines_http
+    assert fake.calls and all("generateContent" in url or url.endswith("/models") or "models" in url
+                              for _, url, _, _ in fake.calls)
+    assert Store().runs()[0]["provider"] == new["name"]
+    assert card
+
+
+def test_예시_지우고_시작하면_이름에_번호가_붙지_않는다(site):
+    boss, _, _ = site
+    boss.get(f"{BOSS}/connect")
+    _post(boss, BOSS, "provider_add", _back="connect", brand="gemini", how="api", key=REAL_LOOKING,
+          clear_examples="1", **{"task_글쓰기": "1"})
+    rows = Store().providers()
+    assert [p["name"] for p in rows] == ["Gemini"] and not rows[0]["example"]
+
+
+def test_잘_돌던_AI_는_키_틀린_새_AI_에게_일을_뺏기지_않는다(site, monkeypatch):
+    boss, _, _ = site
+    _post(boss, BOSS, "clear_examples")
+    _post(boss, BOSS, "provider_add", _back="connect", brand="gemini", how="api", key=REAL_LOOKING,
+          **{"task_글쓰기": "1"})
+    assert Store().pick("글쓰기") == "Gemini"
+    bad = Fake({"/v1/models": (401, json.dumps({"error": {"message": "invalid x-api-key"}}))})
+    monkeypatch.setattr(engines, "_http", bad)
+    r = _post(boss, BOSS, "provider_add", _back="connect", brand="claude", how="api", key=REAL_LOOKING,
+              **{"task_글쓰기": "1"})
+    where = r.headers["location"]
+    assert "ok=" in where and "warn=" in where and "err=" not in where       # 초록 «저장» + 노랑 «연결 확인 실패»
+    page = boss.get(where).text
+    assert 'class="banner ok"' in page and 'class="banner warn"' in page and "연결 확인 실패" in page
+    assert 'class="banner bad"' not in page
+    assert Store().duty()["글쓰기"][0] == "Gemini"                           # 담당은 그대로
+    assert "키 오류(401)" in page and "키 다시 넣기" in page
+
+
+def test_키_없는_카드에서_바로_키를_넣는다(site):
+    boss, _, _ = site
+    _post(boss, BOSS, "clear_examples")
+    store = Store()
+    pid = store.add_provider("Gemini", model="", tasks="요약", brand="gemini")
+    page = boss.get(f"{BOSS}/connect").text
+    assert "키 없음" in page and ">키 넣기</button>" in page and "미연결" not in page
+    r = _post(boss, BOSS, "provider_key", _back="connect", id=str(pid), key=REAL_LOOKING)
+    assert "ok=" in r.headers["location"] and "warn=" not in r.headers["location"]
+    row = Store().provider(pid)
+    assert row["has_key"] and row["status"] == "ok"                          # 저장하고 곧바로 연결 확인까지
+    page = boss.get(f"{BOSS}/connect").text
+    assert "연결됨" in page and ">키 넣기</button>" not in page
+    assert REAL_LOOKING not in page
+
+
+def test_구글의_틀린_키_400_도_키_오류로_읽는다():
+    from routine_hub import views
+    err = engines._fail(400, json.dumps({"error": {"message": "API key not valid. Please pass a valid API key."}}),
+                        REAL_LOOKING)
+    assert "키가 맞지" in str(err) and "(400)" in str(err)
+    assert views.fail_word(str(err)) == "키 오류(400)"
+
+
+def test_구독_계정_카드는_확인할_수_없다고_분명히_말한다(site):
+    boss, _, _ = site
+    _post(boss, BOSS, "clear_examples")
+    _post(boss, BOSS, "provider_add", _back="connect", brand="chatgpt", how="pc", **{"task_글쓰기": "1"})
+    page = boss.get(f"{BOSS}/connect").text
+    assert "Aside 가 대신 합니다" in page and "내 PC 에서 대신 함" in page
+    assert "확인 필요" not in page and ">연결 확인</button>" not in page
+
+
+def test_화면에서_넣은_키는_서버를_다시_띄워도_남는다(tmp_path, monkeypatch):
+    """Cloud Run 은 다시 뜰 때 디스크가 빈다. 키는 장부에 암호로 들어 있고, 장부는 버킷에서 되살아난다."""
+    monkeypatch.setenv("GCS_BUCKET", "bucket-for-test")
+    monkeypatch.setenv("GCS_PREFIX", "mine")
+    monkeypatch.setenv(vault.ENV, VAULT_KEY)                                 # 금고 열쇠는 서버 설정에 따로 있다
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(tmp_path / "a" / "hub.db"))
+
+    class ListBucket(Bucket):
+        def list_blobs(self, name, prefix=""):
+            return [type("B", (), {"name": k}) for k in self.files if k.startswith(prefix)]
+
+    bucket = ListBucket()
+    store = Store()
+    pid = store.add_provider("Gemini", model="g-1", tasks="요약", brand="gemini")
+    store.set_provider_key(pid, REAL_LOOKING)
+    assert keep.save(client=bucket)
+    assert REAL_LOOKING.encode() not in bucket.files["mine/routine-hub/hub.db"]   # 버킷에도 암호로만 올라간다
+
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(tmp_path / "b" / "hub.db"))     # 다시 뜬 서버 — 빈 디스크
+    assert not (tmp_path / "b" / "hub.db").exists()
+    assert keep.restore_all(client=bucket) >= 1
+    again = Store()
+    row = again.provider(pid)
+    assert row["has_key"] and again.provider_key(pid) == REAL_LOOKING
+    fake = Fake()
+    assert runner.run_command(again, "줄여 줘", "요약", transport=fake)["provider"] == "Gemini"
+    sent = json.dumps([list(map(str, c[:3])) for c in fake.calls])
+    assert REAL_LOOKING in sent                                              # 되살아난 키로 실제로 부른다
+
+
+def test_클라우드에서_금고_열쇠가_없으면_키를_받지_않는다(tmp_path, monkeypatch):
+    """열쇠 없이 받으면 다시 뜰 때 못 푼다 — «넣었는데 다음 날 안 됩니다» 를 만들지 않는다."""
+    monkeypatch.setenv("GCS_BUCKET", "bucket-for-test")
+    monkeypatch.delenv(vault.ENV, raising=False)
+    monkeypatch.setenv("ROUTINE_HUB_DB", str(tmp_path / "hub.db"))
+    store = Store()
+    pid = store.add_provider("Gemini", model="g-1", tasks="요약", brand="gemini")
+    with pytest.raises(StoreError):
+        store.set_provider_key(pid, REAL_LOOKING)
+    assert not store.provider(pid)["has_key"]

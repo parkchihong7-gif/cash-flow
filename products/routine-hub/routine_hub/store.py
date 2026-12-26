@@ -351,7 +351,8 @@ class Store:
             db.execute("INSERT INTO secrets(provider_id,blob,saved) VALUES(?,?,?) "
                        "ON CONFLICT(provider_id) DO UPDATE SET blob=excluded.blob, saved=excluded.saved",
                        (provider_id, vault.seal(key), _now()))
-            db.execute("UPDATE providers SET status='unchecked' WHERE id=?", (provider_id,))
+            # 키를 넣은 순간 예시가 아니다 — [예시 지우기] 에 같이 지워지면 안 된다
+            db.execute("UPDATE providers SET status='unchecked', example=0 WHERE id=?", (provider_id,))
 
     def provider_key(self, provider_id: int) -> str:
         """잠가 둔 키를 푼다. 없으면 빈 글자. **화면·기록에 내보내지 않는다** — AI 를 부를 때만 쓴다."""
@@ -421,10 +422,27 @@ class Store:
             return self.pool.toggle_provider(provider_id)
         return self._toggle("providers", provider_id)
 
+    @staticmethod
+    def can_work(provider: dict) -> bool:
+        """지금 일을 받을 수 있는가 — 구독 계정이거나, 키가 들어 있다."""
+        if provider["connect"] == "pc" or provider.get("has_key"):
+            return True
+        return bool(provider.get("env_key") and os.environ.get(provider["env_key"]))
+
+    def candidates(self) -> list[dict]:
+        """담당 후보. 진짜 AI 가 하나라도 있으면 **예시 AI 는 뺀다.** 일할 수 있는 AI 가 먼저 온다.
+
+        먼저 등록했다는 까닭만으로 키 없는 예시가 일을 받으면, 방금 키를 넣은 진짜 AI 가 놀게 된다.
+        """
+        rows = self.providers(only_enabled=True)
+        if any(not r["example"] for r in rows):
+            rows = [r for r in rows if not r["example"]]
+        return sorted(rows, key=lambda r: not self.can_work(r))      # 안정 정렬 — 같은 쪽 안에서는 등록 순서
+
     def assignments(self) -> dict[str, list[str]]:
-        """업무별 담당표 — 업무 낱말 → 맡은 AI 이름들(등록 순서 = 1순위부터)."""
+        """업무별 담당표 — 업무 낱말 → 맡은 AI 이름들(1순위부터). 후보는 `candidates()`."""
         table: dict[str, list[str]] = {}
-        for row in self.providers(only_enabled=True):
+        for row in self.candidates():
             for task in row["task_list"]:
                 table.setdefault(task, []).append(row["name"])
         return table
@@ -434,7 +452,7 @@ class Store:
 
         담당을 따로 정해 두었으면(연결 화면의 «글쓰기: [Claude]») 그 AI, 아니면 그 일을 맡겠다고 한 첫 AI.
         """
-        live = {p["name"] for p in self.providers(only_enabled=True)}
+        live = {p["name"] for p in self.candidates()}
         main, backup = self.duty().get(task, ("", ""))
         for name in (main, backup):
             if name in live:
