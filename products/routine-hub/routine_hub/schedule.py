@@ -6,6 +6,7 @@
 * 매일     `08:00, 13:00`           하루에 몇 번이든 쉼표로
 * 매주     `월 09:00, 목 18:30`     요일을 앞에
 * 매시간   `30`                     매시 몇 분 (비우면 정각)
+* 시간대 반복 `09:00~22:30 매 30분`  매일 그 시간대 안에서 몇 분마다
 * 손으로   (비움)                   [지금 돌리기] 로만
 
 지키는 것
@@ -44,11 +45,35 @@ def _clock(text: str) -> tuple[int, int]:
     return int(match[1]), int(match[2])
 
 
+_SPAN = re.compile(r"^(\d{1,2}:\d{2})\s*[~\-–]\s*(\d{1,2}:\d{2})\s*[,/]?\s*매?\s*(\d{1,3})\s*분?(?:마다)?$")
+
+
+def interval(at: str) -> tuple[tuple[int, int], tuple[int, int], int]:
+    """«09:00~22:30 매 30분» → ((9, 0), (22, 30), 30)."""
+    match = _SPAN.match(str(at or "").strip())
+    if not match:
+        raise ScheduleError("시간대 반복은 «09:00~22:30 매 30분» 처럼 적어 주세요")
+    start, end, every = _clock(match[1]), _clock(match[2]), int(match[3])
+    if start >= end:
+        raise ScheduleError("시간대의 시작이 끝보다 앞이어야 합니다 (자정을 넘기는 시간대는 둘로 나눠 주세요)")
+    if not 5 <= every <= 720:
+        raise ScheduleError("간격은 5분에서 720분 사이로 적어 주세요")
+    return start, end, every
+
+
+def interval_text(at: str) -> str:
+    (h1, m1), (h2, m2), every = interval(at)
+    return f"{h1:02d}:{m1:02d}~{h2:02d}:{m2:02d} 매 {every}분"
+
+
 def parse(cadence: str, at: str) -> list[tuple]:
     """적은 것을 (요일 또는 None, 시, 분) 목록으로. 틀리면 무엇이 틀렸는지 말한다."""
     parts = [p.strip() for p in str(at or "").replace("，", ",").split(",") if p.strip()]
     if cadence == "manual":
         return []
+    if cadence == "interval":
+        (h1, m1), (h2, m2), every = interval(at)
+        return [(None, t // 60, t % 60) for t in range(h1 * 60 + m1, h2 * 60 + m2 + 1, every)]
     if cadence == "hourly":
         if not parts:
             return [(None, None, 0)]

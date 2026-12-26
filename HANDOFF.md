@@ -123,7 +123,13 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   없으면 원문 키 이름으로 추측). 다리 설정 `bridge_max/timeout/quiet`. **선택 기능(기본 꺼짐, `aside_wake`)**: Aside 쪽 깨우기 일정
   (`api/sync`·`routines/<id>/link`·`jobs?claim=1&routine=`·`runner.wake/next_wake`), 호출 알림 웹훅(`call_hook`, 자리만).
   **확인 못 한 것**: 실제 `aside usage --json` 의 모양, 실제 다리 스크립트와의 맞물림, Cloud Run 에서 긴 대기.
-  시험 213개(가짜 다리 `Worker`).
+  **Aside 루틴 대행(2026-12-26)**: 루틴에 `worker`(실행 PC, 일에는 `pc_jobs.target` — 이름 비교는 띄어쓰기·대소문자 무시),
+  `timeout_min`(5~180, 0=다리 설정값), `mode`("pc" = PC 실행형: 승인함·AI 꼬리말·주소 미리 읽기 없음, 틀은 `variants.pc_run`),
+  일정 `interval`(«09:00~22:30 매 30분»). 끊긴 대기 연결에는 맡기지 않음(`request.is_disconnected`, 맡긴 직후 끊기면 `store.unclaim`),
+  `wait?fresh=1` 은 그 다리의 임대를 대기열로(`release_lost`). 기록의 시간은 다리가 받은 때부터(`store.job_seconds`),
+  답의 `<citation>` 꼬리표는 서버가 지움. 다리가 붙어 있으면 깨우기 연결 배지 숨김.
+  실서버에서 다리 v0.3 동작 확인됨(집 PC Aside 보고) — 다리는 아직 `fresh=1`·`variants` 를 모른다.
+  시험 218개(가짜 다리 `Worker`).
   다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
   깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.

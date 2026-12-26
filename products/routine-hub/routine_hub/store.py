@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS changes(
   before TEXT DEFAULT '', created TEXT, undone INTEGER DEFAULT 0);
 """
 
-CADENCE = {"daily": "매일", "weekly": "매주", "hourly": "매시간", "manual": "손으로"}
+CADENCE = {"daily": "매일", "weekly": "매주", "hourly": "매시간", "interval": "시간대 반복", "manual": "손으로"}
+ROUTINE_MODES = ("", "pc")          # "" = AI 결과물 → 승인함 · "pc" = PC 실행형(그 PC 의 Aside 가 실제 작업을 하고 보고만 남김)
 RUN_STATUS = {"ok": "성공", "failed": "실패", "waiting": "기다림", "running": "도는 중",
               "pc": "PC 할 일", "missed": "놓침"}
 APPROVAL_STATUS = {"draft": "승인 기다림", "approved": "발행 대기",
@@ -126,6 +127,10 @@ MIGRATIONS = [
     ("pc_jobs", "outputs", "TEXT DEFAULT ''"),
     ("pc_jobs", "made", "TEXT DEFAULT ''"),
     ("pc_jobs", "tries", "INTEGER DEFAULT 0"),
+    ("pc_jobs", "target", "TEXT DEFAULT ''"),        # 이 일을 받을 PC(다리 이름). 비면 아무 PC
+    ("routines", "worker", "TEXT DEFAULT ''"),       # 이 루틴을 돌릴 PC. 비면 아무 PC
+    ("routines", "timeout_min", "INTEGER DEFAULT 0"),  # 일 하나의 제한 시간(분). 0 이면 다리 설정값
+    ("routines", "mode", "TEXT DEFAULT ''"),
     ("pc_jobs", "thread_id", "TEXT DEFAULT ''"),     # 한 대화 = 한 Aside 세션
     ("pc_jobs", "aside_session", "TEXT DEFAULT ''"), # 이 일을 처리한 Aside 세션 — 같은 대화의 다음 말이 이어받는다
     ("pc_jobs", "notes", "TEXT DEFAULT '[]'"),       # 다리가 올린 진행 메모
@@ -174,6 +179,24 @@ PC_STATUS = {"todo": "기다림", "done": "끝남", "failed": "못 함"}
 
 class StoreError(ValueError):
     """사람이 고칠 수 있는 잘못. 화면에 그대로 보인다."""
+
+
+def _same_pc(a: str, b: str) -> bool:
+    """PC 이름이 같은가 — 띄어쓰기·대소문자는 가리지 않는다(«집PC» = «집 PC»)."""
+    return "".join(str(a).split()).lower() == "".join(str(b).split()).lower() != ""
+
+
+def _minutes(value) -> int:
+    """루틴의 제한 시간(분). 비우면 0(다리 설정값), 아니면 5~180."""
+    if value in (None, "", 0, "0"):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise StoreError("제한 시간은 숫자(분)로 적어 주세요") from None
+    if not 5 <= number <= 180:
+        raise StoreError("제한 시간은 5분에서 180분 사이로 적어 주세요 (비우면 다리 설정값)")
+    return number
 
 
 def _now() -> str:
@@ -590,12 +613,13 @@ class Store:
     def add_routine(self, name: str, *, cadence: str = "daily", at: str = "",
                     steps: list[dict] | None = None, deliver: str = "",
                     needs_approval: bool = True, example: bool = False, owner: str = "사장님",
-                    rules_ref: str = "", rules_text: str = "") -> int:
+                    rules_ref: str = "", rules_text: str = "", worker: str = "", timeout_min: int = 0,
+                    mode: str = "") -> int:
         name = (name or "").strip()
         if not name:
             raise StoreError("루틴 이름을 적어 주세요")
         if cadence not in CADENCE:
-            raise StoreError("언제 돌릴지는 매일·매주·매시간·손으로 중에서 고릅니다")
+            raise StoreError("언제 돌릴지는 매일·매주·매시간·시간대 반복·손으로 중에서 고릅니다")
         steps = [s for s in (steps or []) if (s.get("task") or "").strip()]
         if not steps:
             raise StoreError("무엇을 할지 한 단계 이상 적어 주세요")
@@ -603,16 +627,18 @@ class Store:
             schedule.parse(cadence, at)
         except schedule.ScheduleError as exc:
             raise StoreError(str(exc)) from None
-        # 글·그림·영상이 든 루틴은 사람 확인을 끌 수 없다.
-        if any(s["task"] in ALWAYS_REVIEW for s in steps):
-            needs_approval = True
+        mode = mode if mode in ROUTINE_MODES else ""
+        if mode == "pc":
+            needs_approval = False                    # PC 실행형은 보고만 남긴다 — 발행·검수는 그 스킬 규칙이 맡는다
+        elif any(s["task"] in ALWAYS_REVIEW for s in steps):
+            needs_approval = True                     # 글·그림·영상이 든 루틴은 사람 확인을 끌 수 없다
         with self._db() as db:
             cur = db.execute(
                 "INSERT INTO routines(name,cadence,at,steps,deliver,needs_approval,example,created,owner,"
-                "rules_ref,rules_text) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "rules_ref,rules_text,worker,timeout_min,mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, cadence, at.strip(), json.dumps(steps, ensure_ascii=False), deliver.strip(),
                  int(needs_approval), int(example), _now(), owner if owner in ROUTINE_OWNERS else "사장님",
-                 rules_ref.strip()[:120], rules_text.strip()[:6000]))
+                 rules_ref.strip()[:120], rules_text.strip()[:6000], worker.strip()[:60], _minutes(timeout_min), mode))
             return cur.lastrowid
 
     def routines(self, trashed: bool = False) -> list[dict]:
@@ -625,14 +651,15 @@ class Store:
     def update_routine(self, routine_id: int, **changes) -> dict:
         """루틴을 고친다. 만들 때와 같은 검사를 거친다. 고치기 전 모습을 돌려준다(되돌리기용)."""
         before = self.routine(routine_id)
-        allowed = {"name", "cadence", "at", "steps", "deliver", "needs_approval", "enabled", "rules_ref", "rules_text"}
+        allowed = {"name", "cadence", "at", "steps", "deliver", "needs_approval", "enabled", "rules_ref", "rules_text",
+                   "worker", "timeout_min", "mode"}
         new = {k: v for k, v in changes.items() if k in allowed and v is not None}
         name = str(new.get("name", before["name"])).strip()
         if not name:
             raise StoreError("루틴 이름을 적어 주세요")
         cadence, at = new.get("cadence", before["cadence"]), str(new.get("at", before["at"]))
         if cadence not in CADENCE:
-            raise StoreError("언제 돌릴지는 매일·매주·매시간·손으로 중에서 고릅니다")
+            raise StoreError("언제 돌릴지는 매일·매주·매시간·시간대 반복·손으로 중에서 고릅니다")
         steps = [s for s in new.get("steps", before["step_list"]) if (s.get("task") or "").strip()]
         if not steps:
             raise StoreError("무엇을 할지 한 단계 이상 적어 주세요")
@@ -641,9 +668,16 @@ class Store:
         except schedule.ScheduleError as exc:
             raise StoreError(str(exc)) from None
         review = bool(new.get("needs_approval", before["needs_approval"]))
-        if any(s["task"] in ALWAYS_REVIEW for s in steps):
+        mode = new.get("mode", before["mode"])
+        mode = mode if mode in ROUTINE_MODES else ""
+        if mode == "pc":
+            review = False
+        elif any(s["task"] in ALWAYS_REVIEW for s in steps):
             review = True
         with self._db() as db:
+            db.execute("UPDATE routines SET worker=?, timeout_min=?, mode=? WHERE id=?",
+                       (str(new.get("worker", before["worker"])).strip()[:60],
+                        _minutes(new.get("timeout_min", before["timeout_min"])), mode, routine_id))
             db.execute("UPDATE routines SET name=?, cadence=?, at=?, steps=?, deliver=?, needs_approval=?, enabled=?, "
                        "rules_ref=?, rules_text=? WHERE id=?",
                        (name, cadence, at.strip(), json.dumps(steps, ensure_ascii=False),
@@ -923,15 +957,15 @@ class Store:
     def add_pc_job(self, title: str, body: str, *, task: str = "", provider: str = "",
                    routine_id: int | None = None, run_id: int | None = None, step: int = 0,
                    so_far: list | None = None, kind: str = "", priority: str = "normal", origin: str = "",
-                   parent_id: int | None = None, thread_id: str = "") -> int:
+                   parent_id: int | None = None, thread_id: str = "", target: str = "") -> int:
         kind = kind or ("routine_run" if run_id and routine_id else "task")
         with self._db() as db:
             return db.execute(
                 "INSERT INTO pc_jobs(title,body,task,provider,routine_id,created,run_id,step,so_far,kind,priority,"
-                "origin,parent_id,made_at,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "origin,parent_id,made_at,thread_id,target) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 ((title or "PC 할 일").strip()[:200], body, task, provider, routine_id, _now(), run_id, step,
                  json.dumps(so_far or [], ensure_ascii=False), kind, "now" if priority == "now" else "normal",
-                 origin[:20000], parent_id, _stamp(), str(thread_id)[:40])).lastrowid
+                 origin[:20000], parent_id, _stamp(), str(thread_id)[:40], str(target).strip()[:60])).lastrowid
 
     def waiting_on_pc(self, routine_id: int) -> bool:
         """이 루틴이 PC 에 맡긴 일이 아직 안 돌아왔는가(되묻는 중인 것도 포함)."""
@@ -944,10 +978,41 @@ class Store:
             raise StoreError("그 번호의 일이 없습니다")
         return rows[0]
 
-    def free_jobs(self) -> list[dict]:
-        """지금 가져갈 수 있는 일 — 아직 안 끝났고, 아무도 맡지 않았거나 맡은 시간이 지난 것. 급한 것이 먼저."""
-        return self._rows("SELECT * FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) "
+    def free_jobs(self, worker: str | None = None) -> list[dict]:
+        """지금 가져갈 수 있는 일 — 아직 안 끝났고, 아무도 맡지 않았거나 맡은 시간이 지난 것. 급한 것이 먼저.
+
+        worker 를 주면 그 PC 가 받을 수 있는 것만(받을 PC 가 정해지지 않았거나 그 PC 인 일).
+        """
+        rows = self._rows("SELECT * FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) "
                           "ORDER BY (priority='now') DESC, id", _stamp())
+        return rows if worker is None else [j for j in rows if not j["target"] or _same_pc(j["target"], worker)]
+
+    def release_lost(self, worker: str) -> int:
+        """이 다리가 받아 놓고 잃어버린 임대를 대기열로 돌린다(다리가 다시 켜졌을 때). 돌린 수."""
+        if not worker:
+            return 0
+        with self._db() as db:
+            return db.execute("UPDATE pc_jobs SET lease_id='', lease_until='', progress='' WHERE status='todo' AND worker=? "
+                              "AND lease_until>=?", (worker[:60], _stamp())).rowcount
+
+    def unclaim(self, job_ids: list[int]) -> None:
+        """방금 맡긴 일을 도로 대기열에(받을 연결이 끊겨 답을 못 보냈을 때)."""
+        with self._db() as db:
+            for job_id in job_ids:
+                db.execute("UPDATE pc_jobs SET lease_id='', lease_until='', progress='' WHERE id=? AND status='todo'", (job_id,))
+
+    def job_seconds(self, job: dict) -> float:
+        """이 일(루틴이면 그 실행의 첫 일)을 PC 가 받은 때부터 지금까지 몇 초."""
+        first = job
+        if job.get("run_id") and job.get("routine_id"):
+            rows = self._rows("SELECT * FROM pc_jobs WHERE run_id=? ORDER BY id LIMIT 1", job["run_id"])
+            first = rows[0] if rows else job
+        for text in (first.get("took_at") or "", first.get("made_at") or ""):
+            try:
+                return max(0.0, (schedule.now() - schedule.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")).total_seconds())
+            except ValueError:
+                continue
+        return 0.0
 
     def claim_jobs(self, limit: int = 3, worker: str = "", routine_id: int | None = None,
                    only_routines: bool = False) -> list[dict]:
@@ -959,8 +1024,9 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             only = ("AND routine_id=? " if routine_id else "") + ("AND kind='routine_run' " if only_routines else "")
             args = (_stamp(), routine_id) if routine_id else (_stamp(),)
-            rows = db.execute("SELECT id FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) " + only
-                              + "ORDER BY (priority='now') DESC, id LIMIT ?", (*args, max(1, min(int(limit), 10)))).fetchall()
+            rows = db.execute("SELECT id, target FROM pc_jobs WHERE status='todo' AND (lease_until='' OR lease_until<?) " + only
+                              + "ORDER BY (priority='now') DESC, id", args).fetchall()
+            rows = [x for x in rows if not x["target"] or _same_pc(x["target"], worker)][:max(1, min(int(limit), 10))]
             for row in rows:
                 lease = _secrets.token_hex(8)
                 db.execute("UPDATE pc_jobs SET lease_id=?, lease_until=?, worker=?, "
@@ -1035,7 +1101,7 @@ class Store:
         new = self.add_pc_job(job["title"], body, task=job["task"], provider=job["provider"],
                               routine_id=job["routine_id"], run_id=job["run_id"], step=job["step"],
                               so_far=json.loads(job["so_far"] or "[]"), kind=job["kind"], priority="now",
-                              origin=job["origin"], parent_id=job_id, thread_id=job["thread_id"])
+                              origin=job["origin"], parent_id=job_id, thread_id=job["thread_id"], target=job["target"])
         with self._db() as db:
             db.execute("UPDATE pc_jobs SET status='answered', result=?, finished=? WHERE id=?",
                        (answer[:4000], _now(), job_id))

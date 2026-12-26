@@ -179,11 +179,15 @@ def mount(app) -> None:
 
     waiting = {"n": 0}
 
-    async def aside_wait(store: Store, query: dict) -> Response:
+    async def aside_wait(store: Store, query: dict, request: Request | None = None) -> Response:
         """붙어서 기다리기. 기다리는 동안 일하는 실(thread)을 잡지 않는다 — 여러 곳이 붙어 있어도 화면이 느려지지 않는다."""
         def out(status: int, body: dict) -> Response:
             return reply(status, json.dumps(body, ensure_ascii=False))
+        async def gone() -> bool:
+            return request is not None and await request.is_disconnected()
         await run_in_threadpool(store.saw_worker, str(query.get("worker") or ""))   # 붙은 순간부터 «다리 연결됨»
+        if str(query.get("fresh") or "") in ("1", "true"):     # 다리가 방금 켜졌다 — 잃어버린 임대를 대기열로 돌린다
+            await run_in_threadpool(store.release_lost, str(query.get("worker") or ""))
         try:
             limit = aside.wait_limit(query)
         except aside.Oops as oops:
@@ -194,8 +198,13 @@ def mount(app) -> None:
         try:
             until = time.monotonic() + limit
             while True:
+                if await gone():
+                    return reply(204)                          # 다리가 끊겼다 — 받을 곳이 없으니 일을 맡기지 않는다
                 found = await run_in_threadpool(aside.wait_look, store, query, time.monotonic() >= until)
                 if found is not None:
+                    if found.get("claimed") and await gone():  # 맡기는 사이에 끊겼다 — 도로 대기열에
+                        await run_in_threadpool(store.unclaim, [j["id"] for j in found["claimed"]])
+                        return reply(204)
                     await run_in_threadpool(_saved, store)
                     return out(200, found)
                 await asyncio.sleep(aside.WAIT_STEP)
@@ -211,7 +220,7 @@ def mount(app) -> None:
             return reply(429, json.dumps({"error": "요청이 너무 잦습니다(1분에 60번까지)",
                                           "hint": "일이 없을 때는 api/wait?timeout=25&claim=1 로 붙어서 기다리세요. 1분 뒤 다시 하세요"}, ensure_ascii=False))
         if request.method == "GET" and rest.strip("/") == "wait":
-            return await aside_wait(store, dict(request.query_params))
+            return await aside_wait(store, dict(request.query_params), request)
         raw = await body_of(request)
         if raw is None:
             return reply(413)

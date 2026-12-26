@@ -3004,3 +3004,136 @@ def test_선택_기능_다음_깨움_시각과_호출_알림(aside_pc, monkeypat
     _post(boss, BOSS, "aside_wake")
     store.set_setting("pc_seen", "2020-01-01 00:00")
     assert re.search(r"Aside 에게 전달 대기 — 다음 Aside 깨움: (오늘|내일) \d\d:\d\d\((동기화|루틴 «한낮 루틴»)\)", boss.get(f"{BOSS}/part/live").text)
+
+
+# ════════════════════════════════════════════════ Aside 루틴 대행 — 실행 PC · 제한 시간 · 시간대 반복 · PC 실행형
+@pc_only
+def test_실행_PC_를_정한_루틴은_그_다리만_받는다(aside_pc):
+    boss, _, home, _ = aside_pc
+    home.name = "집PC"
+    office = Worker(boss, name="회사PC")
+    rid = home.post("routines", name="집에서만", schedule="손으로", worker="집PC", timeout_min=60,
+                    steps=[{"task": "요약", "instruction": "오늘 실적을 세 줄로"}]).json()["routine"]["id"]
+    got = home.get(f"routines/{rid}").json()["routine"]
+    assert got["worker"] == "집PC" and got["timeout_min"] == 60 and got["mode"] == "ai"
+    assert home.post(f"routines/{rid}/run").status_code == 200
+    assert office.claim() == []                                              # 다른 PC 는 못 받는다
+    assert office.get("wait", timeout=0, claim=1, worker="회사PC").json()["claimed"] == []
+    job = home.get("wait", timeout=0, claim=1, worker="집 pc").json()["claimed"][0]     # 띄어쓰기·대소문자는 가리지 않는다
+    assert job["worker"] == "집PC" and job["timeout_min"] == 60 and job["kind"] == "routine_run"
+    assert home.post(f"jobs/{job['id']}/done", answer="실적 요약 세 줄").status_code == 200
+    page = boss.get(f"{BOSS}/routines").text
+    assert "실행 PC: 집PC" in page and "제한 60분" in page and 'name="timeout_min"' in page
+    # 화면에서도 고른다 — 비우면 아무 PC · 다리 설정값
+    _post(boss, BOSS, "routine_pc", _back="routines", id=rid, worker="", timeout_min="")
+    got = home.get(f"routines/{rid}").json()["routine"]
+    assert got["worker"] is None and got["timeout_min"] is None
+    assert home.send("PATCH", f"routines/{rid}", timeout_min=3).status_code == 400
+    assert home.send("PATCH", f"routines/{rid}", timeout_min=181).status_code == 400
+
+
+@pc_only
+def test_시간대_반복_일정은_간격대로_다음_실행이_잡힌다(aside_pc):
+    from routine_hub import schedule
+    _, _, w, _ = aside_pc
+    spec = schedule.parse("interval", "09:00~22:30 매 30분")
+    assert len(spec) == 28 and spec[0] == (None, 9, 0) and spec[1] == (None, 9, 30) and spec[-1] == (None, 22, 30)
+    at = schedule.datetime(2026, 12, 26, 9, 10, tzinfo=schedule.now().tzinfo)
+    first = schedule.next_time("interval", "09:00~22:30 매 30분", after=at)
+    second = schedule.next_time("interval", "09:00~22:30 매 30분", after=first)
+    assert (first.hour, first.minute) == (9, 30) and (second - first) == timedelta(minutes=30)
+    late = schedule.next_time("interval", "09:00~22:30 매 30분", after=at.replace(hour=22, minute=40))
+    assert (late.day, late.hour, late.minute) == (27, 9, 0)                  # 시간대가 끝나면 다음 날 처음
+    made = w.post("routines", name="반복 시험", schedule="매일 09:00~22:30 매 30분", mode="pc", timeout_min=60,
+                  steps=[{"instruction": "채널 실적을 확인해 보고해 줘"}]).json()["routine"]
+    assert made["cadence"] == "interval" and made["schedule"] == "매일 09:00~22:30 매 30분"
+    assert made["mode"] == "pc" and made["review"] is False and made["next_run"]
+    also = w.post("routines", name="반복 시험 2", steps=[{"task": "요약", "instruction": "x"}],
+                  schedule={"cadence": "interval", "from": "10:00", "to": "12:00", "every_min": 60}).json()["routine"]
+    assert also["schedule"] == "매일 10:00~12:00 매 60분"
+    bad = w.post("routines", name="나쁜 간격", schedule="매일 09:00~10:00 매 2분", steps=[{"task": "요약", "instruction": "x"}])
+    assert bad.status_code == 400 and "5분" in bad.json()["error"]
+    m = w.get("manifest").json()
+    assert "매일 09:00~22:30 매 30분" in m["schedule"]["examples"] and "시간대 반복" in m["schedule"]["grammar"]
+    assert m["limits"]["routine_timeout_min"] == [5, 180] and "pc" in m["routine_modes"] and "worker" in m["routing"]
+
+
+@pc_only
+def test_PC_실행형_루틴은_승인함을_거치지_않고_보고만_남긴다(aside_pc):
+    boss, _, w, _ = aside_pc
+    store = Store()
+    seen = []
+    import routine_hub.runner as runner_mod
+    real = runner_mod.read_pages
+    runner_mod.read_pages = lambda urls, **kw: seen.append(urls) or real([], **kw)
+    try:
+        rid = w.post("routines", name="쇼츠 올리기", schedule="손으로", mode="pc", rules_ref="shorts-upload",
+                     steps=[{"task": "글쓰기", "instruction": "https://studio.example.com/channel 에 들어가 어제 실적을 적어 줘"}]
+                     ).json()["routine"]["id"]
+        assert w.post(f"routines/{rid}/run").status_code == 200
+    finally:
+        runner_mod.read_pages = real
+    assert seen == []                                                        # 서버가 주소를 미리 읽지 않는다
+    job = w.get("wait", timeout=0, claim=1, worker=w.name).json()["claimed"][0]
+    assert job["mode"] == "pc" and job["template"] == "pc_run"
+    assert "[읽어 온 페이지 1]" not in job["instructions"] and "실제 작업" in job["instructions"]
+    assert "shorts-upload" in job["instructions"] and "[따를 스킬]\nshorts-upload" in job["context"]
+    tpl = w.get("manifest").json()["bridge_prompt_template"]
+    assert "실제 작업" in tpl["variants"]["pc_run"]["text"] and "승인은 건드리지 않습니다" in tpl["variants"]["pc_run"]["text"]
+    with store._db() as db:                                                  # 다리가 95초 전에 받았다
+        db.execute("UPDATE pc_jobs SET took_at=? WHERE id=?",
+                   ((schedule_now() - timedelta(seconds=95)).strftime("%Y-%m-%d %H:%M:%S"), job["id"]))
+    before = len(store.approvals())
+    done = w.post(f"jobs/{job['id']}/done", answer='<citation refs="a1">조회수 1,200회</citation> — 올렸습니다.')
+    assert done.status_code == 200
+    assert len(store.approvals()) == before                                  # 글쓰기 단계여도 승인함에 넣지 않는다
+    run = [r for r in store.runs() if r["routine_id"] == rid][0]
+    assert run["status"] == "ok" and run["result"] == "조회수 1,200회 — 올렸습니다."   # 꼬리표·«AI 생성» 꼬리말 없음
+    assert 90 <= run["seconds"] <= 120                                       # 기록의 시간 = 다리가 받은 때부터
+    assert "🖥 PC 실행형" in boss.get(f"{BOSS}/routines").text
+    # 보통 루틴은 그대로 — 글쓰기는 승인함으로
+    rid2 = w.post("routines", name="보통 글", schedule="손으로", steps=[{"task": "글쓰기", "instruction": "소개 글"}]).json()["routine"]["id"]
+    w.post(f"routines/{rid2}/run")
+    job2 = w.claim()[0]
+    w.post(f"jobs/{job2['id']}/done", answer="소개 글입니다")
+    assert len(store.approvals()) == before + 1
+
+
+@pc_only
+def test_끊긴_대기_연결에는_일을_맡기지_않고_다시_켠_다리는_바로_받는다(aside_pc):
+    import asyncio
+    from routine_hub import mount, runner
+    boss, _, w, _ = aside_pc
+    store = Store()
+
+    class Gone:
+        async def is_disconnected(self):
+            return True
+
+    app = boss.app
+    wait = None
+    for cell in (c for r in app.routes if getattr(r, "endpoint", None) is not None
+                 for c in (r.endpoint.__closure__ or ())):
+        if getattr(cell.cell_contents, "__name__", "") == "aside_wait":
+            wait = cell.cell_contents
+    assert wait is not None
+    runner.run_command(store, "끊긴 연결 시험", "단순 정보 확인")
+    out = asyncio.run(wait(store, {"timeout": "0", "claim": "1", "worker": "집PC"}, Gone()))
+    assert out.status_code == 204 and len(store.free_jobs()) == 1            # 끊긴 연결은 일을 맡지 못한다
+    job = w.get("wait", timeout=0, claim=1, worker="집PC").json()["claimed"][0]
+    assert store.free_jobs() == []
+    # 다리가 일을 쥔 채 꺼졌다가 다시 켜졌다 — fresh=1 로 붙으면 15분을 기다리지 않고 다시 받는다
+    assert w.get("wait", timeout=0, claim=1, worker="집PC").json()["claimed"] == []
+    again = w.get("wait", timeout=0, claim=1, worker="집PC", fresh=1).json()["claimed"]
+    assert [j["id"] for j in again] == [job["id"]]
+
+
+@pc_only
+def test_다리가_붙어_있으면_깨우기_연결_표시를_숨긴다(aside_pc):
+    boss, _, w, _ = aside_pc
+    store = Store()
+    store.set_setting("aside_wake", "1")
+    w.post("routines", name="깨우기 시험", schedule="매일 08:00", steps=[{"task": "요약", "instruction": "x"}])
+    assert "Aside 일정 연결 필요" in boss.get(f"{BOSS}/routines").text
+    w.get("wait", timeout=0, worker="집PC")
+    assert "Aside 일정 연결 필요" not in boss.get(f"{BOSS}/routines").text

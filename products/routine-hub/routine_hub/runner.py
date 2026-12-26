@@ -214,7 +214,7 @@ def pc_done(store: Store, job_id: int, result: str = "", *, ok: bool = True, rev
         return {"status": "failed", "message": f"PC 할 일 {job_id}번을 «못 함» 으로 적었습니다"}
     marked = _marked(store, result)
     if mine:
-        store.finish_run(mine, status="ok", result=marked, note="내 PC 의 Aside 가 함")
+        store.finish_run(mine, status="ok", result=marked, note="내 PC 의 Aside 가 함", seconds=store.job_seconds(job))
     else:
         store.add_run(job["title"], routine_id=job["routine_id"], source="PC", provider=job["provider"],
                       status="ok", result=marked)
@@ -240,7 +240,7 @@ def _resume(store: Store, job: dict, result: str, ok: bool) -> dict:
         store.finish_run(job["run_id"], status="failed", note="루틴이 지워져 이어 가지 못함")
         return {"status": "failed", "message": "그 루틴이 지워져 이어 가지 못했습니다"}
     done = json.loads(job.get("so_far") or "[]") + [{"task": job["task"], "provider": job["provider"], "result": result}]
-    out = _advance(store, routine, job["run_id"], n + 1, done, source="PC")
+    out = _advance(store, routine, job["run_id"], n + 1, done, source="PC", spent=store.job_seconds(job))
     tail = {"ok": "루틴이 끝났습니다", "pc": "다음 단계를 «PC 할 일» 로 남겼습니다"}.get(out["status"], "다음 단계에서 멈췄습니다")
     return {"status": out["status"], "message": f"PC 할 일 {job['id']}번을 받았습니다 · {tail}"}
 
@@ -367,7 +367,7 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
 
 
 def _advance(store: Store, routine: dict, run_id: int, start: int, done: list, *, source: str = "예약",
-             transport=None, outputs: Path | None = None, fetcher=None) -> dict:
+             transport=None, outputs: Path | None = None, fetcher=None, spent: float | None = None) -> dict:
     """`start` 번째 단계부터 끝까지. `done` 은 앞 단계들의 [{task, provider, result}]."""
     routine_id = routine["id"]
     started = time.monotonic()
@@ -395,13 +395,20 @@ def _advance(store: Store, routine: dict, run_id: int, start: int, done: list, *
                     notes.append(f"{n}단계 {seen['note']} — 뒤 단계는 돌리지 않음")
                     break
                 ask_text = WATCH_ASK + seen["text"]
+            elif routine["mode"] == "pc":
+                # PC 실행형: 서버가 주소를 미리 읽지 않는다(로그인이 필요한 페이지는 그 PC 에서 연다)
+                skill = f"먼저 «{routine['rules_ref']}» 스킬을 읽고 그 규칙을 따릅니다. " if routine["rules_ref"] else ""
+                ask_text = ("[PC 실행형 루틴] 이 PC 에서 아래 지시대로 실제 작업을 합니다. " + skill
+                            + "끝에 사장님이 읽을 보고(한 일·결과·못 한 것과 까닭)를 씁니다. "
+                              "접속키·대시보드 설정·승인은 건드리지 않습니다.\n\n[지시]\n" + ask_text)
             else:
                 ask_text += read_pages(web.find_urls(ask_text), fetcher=fetcher)
             task = STEP_ALIAS.get(task, task)
             if carried:
                 ask_text += "\n\n[앞 단계에서 넘어온 것]\n" + carried[:12000]
             got = _attempt(store, ask_text, task, step.get("provider") or "", transport=transport, outputs=outputs,
-                           link={"routine_id": routine_id, "run_id": run_id, "step": n, "so_far": done})
+                           link={"routine_id": routine_id, "run_id": run_id, "step": n, "so_far": done,
+                                 "target": routine["worker"]})
             if got["provider"]:
                 who.append(got["provider"])
             if got["note"]:
@@ -423,15 +430,18 @@ def _advance(store: Store, routine: dict, run_id: int, start: int, done: list, *
     except Exception as exc:              # 도는 중에 죽어도 «도는 중» 으로 남지 않게
         status = "failed"
         notes.append(f"뜻밖의 오류: {type(exc).__name__}")
-    seconds = time.monotonic() - started
-    result = _marked(store, "\n\n".join(parts)) if parts else ""
+    seconds = (spent or 0.0) + time.monotonic() - started
+    if routine["mode"] == "pc":                       # 보고 그대로 — «AI 생성» 꼬리말을 붙이지 않는다
+        result = done[-1]["result"] if len(done) == 1 else "\n\n".join(parts)
+    else:
+        result = _marked(store, "\n\n".join(parts)) if parts else ""
     store.finish_run(run_id, status=status, seconds=seconds, provider=" → ".join(who),
                      note="; ".join(notes), result=result if status != "pc" else "", tokens_in=tokens_in,
                      tokens_out=tokens_out, cost_won=cost)
     if quiet:
         message = f"«{routine['name']}» — 바뀐 곳이 없어 조용히 끝냈습니다"
     elif status == "ok":
-        if routine["needs_approval"]:
+        if routine["needs_approval"] and routine["mode"] != "pc":
             title = f"{routine['name']} · {store.run(run_id)['started']}"
             store.add_approval(title, result, routine_id=routine_id, provider=" → ".join(who),
                                task=last_task, prompt=last_prompt)

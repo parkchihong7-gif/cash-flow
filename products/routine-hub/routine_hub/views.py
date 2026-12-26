@@ -343,6 +343,10 @@ def routines(ctx: Ctx) -> str:
                (f'<span class="badge" title="{e(r["rules_text"][:300])}">규칙: {e(r["rules_ref"])}</span>' if r["rules_ref"] else "") + \
                ('<span class="badge" title="글·그림·영상은 사람이 봐야 다음으로 넘어갑니다">🔒 사람 확인</span>'
                 if r["needs_approval"] else "") + \
+               ('<span class="badge blue" title="그 PC 의 Aside 가 실제 작업을 하고 보고만 남깁니다. 승인함을 거치지 않습니다">'
+                '🖥 PC 실행형</span>' if r["mode"] == "pc" else "") + \
+               (f'<span class="badge">실행 PC: {e(r["worker"])}</span>' if r["worker"] else "") + \
+               (f'<span class="badge">제한 {r["timeout_min"]}분</span>' if r["timeout_min"] else "") + \
                (f'<span class="badge bad">맡을 AI 없음: {e(", ".join(lost))}</span>' if lost else "") + wake_badge(store, r)
         hid = f'<input type="hidden" name="id" value="{r["id"]}">'
         switch = form(ctx, "routine_toggle", "routines",
@@ -351,9 +355,22 @@ def routines(ctx: Ctx) -> str:
         run = form(ctx, "routine_run", "routines", f'{hid}<button class="btn icon" title="지금 돌리기">▶</button>', 'class="inline"')
         delete = form(ctx, "routine_delete", "routines",
                       f'{hid}<button class="btn icon danger" title="지우기" data-twice="정말 지울까요?">🗑</button>', 'class="inline"')
+        names = [w["name"] for w in store.workers() if w["name"]]
+        if r["worker"] and r["worker"] not in names:
+            names.append(r["worker"])
+        picks = '<option value="">아무 PC</option>' + "".join(
+            f'<option value="{e(n)}"{" selected" if n == r["worker"] else ""}>{e(n)}</option>' for n in names)
+        where = "" if Store.server_ai() or r["example"] else (
+            '<details style="margin-top:8px"><summary class="muted">실행 PC · 제한 시간</summary>'
+            + form(ctx, "routine_pc", "routines",
+                   f'{hid}<div class="row" style="margin-top:8px"><select name="worker" style="max-width:200px" aria-label="실행 PC">{picks}</select>'
+                   f'<input type="number" name="timeout_min" min="5" max="180" style="max-width:150px" aria-label="제한 시간(분)" '
+                   f'placeholder="제한(분) 5~180" value="{r["timeout_min"] or ""}"><button class="btn sm">저장</button></div>'
+                   '<p class="muted" style="margin:6px 0 0">실행 PC 를 고르면 그 다리만 이 루틴을 받습니다. 제한 시간을 비우면 다리 설정값을 씁니다.</p>')
+            + '</details>')
         cards += (f'<div class="item"><div class="head"><span class="title">{e(r["name"])}</span>{switch}{run}{delete}</div>'
                   f'<div class="row" style="margin:8px 0">{tags}<span class="badge blue">다음 실행: {e(when)}</span></div>'
-                  f'{steps_chain(r["step_list"])}</div>')
+                  f'{steps_chain(r["step_list"])}{where}</div>')
     if not cards:
         cards = '<p class="muted center">아직 루틴이 없습니다. 아래에서 템플릿을 골라 만들어 보세요.</p>'
     gone = ""
@@ -387,8 +404,8 @@ def routines(ctx: Ctx) -> str:
         '<label class="f" for="rname">이름</label><input type="text" id="rname" name="name" placeholder="예: 아침 블로그 준비" required>'
         f'<label class="f">② 언제 돌릴까요 <span class="muted small">(한국 시각)</span></label><div class="chips">{whens}</div>'
         '<div id="customwhen" class="hide row" style="margin-top:8px"><select name="cadence" style="max-width:150px" aria-label="되풀이">'
-        '<option value="daily">매일</option><option value="weekly">매주</option><option value="hourly">매시간</option></select>'
-        '<input type="text" name="at" style="max-width:260px" placeholder="매일: 08:00, 13:00 · 매주: 월 09:00 · 매시간: 30" aria-label="때"></div>'
+        '<option value="daily">매일</option><option value="weekly">매주</option><option value="hourly">매시간</option><option value="interval">시간대 반복</option></select>'
+        '<input type="text" name="at" style="max-width:260px" placeholder="매일: 08:00, 13:00 · 매주: 월 09:00 · 매시간: 30 · 시간대 반복: 09:00~22:30 매 30분" aria-label="때"></div>'
         f'<label class="f">③ 무엇을 차례로 할까요 {tip("앞 단계의 결과가 다음 단계로 넘어갑니다. 최대 3단계.")}</label>{stepboxes}'
         '<button type="button" class="btn sm" id="addstep">＋ 단계 더하기</button>'
         '<p class="help">🔒 글쓰기·이미지·동영상 단계가 있으면 결과를 <b>사람이 보고 승인해야</b> 다음으로 넘어갑니다. 끌 수 없습니다.</p>'
@@ -869,8 +886,8 @@ def job_word(j: dict) -> tuple[str, str]:
 
 def wake_badge(store: Store, r: dict) -> str:
     """(선택 기능) Aside 쪽 깨우기 일정과 이어졌는지. 기본(다리)에서는 아무것도 안 보인다."""
-    if Store.server_ai() or r["example"] or store.settings()["aside_wake"] != "1":
-        return ""
+    if Store.server_ai() or r["example"] or store.settings()["aside_wake"] != "1" or store.bridges():
+        return ""                                    # 다리가 붙어 있으면 Aside 쪽 깨우기 일정은 필요 없다
     state = aside.wake_of(store, r)["state"]
     return {"needs_link": '<span class="badge warn">Aside 일정 연결 필요 — 다음 동기화 때 자동 연결</span>',
             "stale": '<span class="badge warn">일정이 바뀜 — 다음 동기화 때 Aside 일정도 맞춰집니다</span>',

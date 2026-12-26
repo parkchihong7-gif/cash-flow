@@ -35,7 +35,7 @@ PREVIEW_COOKIE = "hub_preview"
 NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex"}
 
 #: 고객도 할 수 있는 동작. 나머지는 사장님·운영자만.
-CLIENT_ACTIONS = {"command", "fav_delete", "page_forget", "routine_new", "routine_toggle", "routine_run",
+CLIENT_ACTIONS = {"command", "fav_delete", "page_forget", "routine_new", "routine_toggle", "routine_run", "routine_pc",
                   "routine_delete", "decide", "published", "onboard_done",
                   "aside_answer", "aside_undo", "routine_restore", "door_new"}
 OWNER_ACTIONS = {"telegram", "tick", "call_hook"}
@@ -184,6 +184,9 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
                 raise StoreError(f"«{WATCH}» 단계에 지켜볼 주소를 적어 주세요 (https:// 로 시작)")
         store.add_routine(str(form.get("name") or ""), cadence=cadence, at=at, steps=steps, needs_approval=True)
         return "saved=루틴을 만들었습니다. ▶ 를 누르면 지금 한 번 돌려 볼 수 있습니다"
+    if action == "routine_pc":
+        store.update_routine(_id(form), worker=str(form.get("worker") or ""), timeout_min=str(form.get("timeout_min") or "0"))
+        return "saved=실행 PC 와 제한 시간을 저장했습니다"
     if action == "routine_toggle":
         return "saved=" + ("루틴을 켰습니다" if store.toggle_routine(_id(form)) else "루틴을 껐습니다")
     if action == "routine_delete":
