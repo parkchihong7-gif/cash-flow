@@ -12,15 +12,17 @@ Cloud Run 은 포트가 하나라 `python cli.py serve` 를 따로 띄울 수 �
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import html
 import os
+import re
 
 from fastapi import Request                      # 이 모듈은 통합 대시보드만 부른다(그쪽에 fastapi 가 있다)
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
-from . import door, hook, keep
+from . import door, hook, keep, space
 from .store import Store, StoreError
 
 OPEN_PREFIXES = ("/mcp", "/hook/")
@@ -37,6 +39,34 @@ def tokens() -> tuple[str, str]:
     if mcp and pc and mcp == pc:
         return "", ""                     # 같은 열쇠면 둘 다 닫는다
     return mcp, pc
+
+
+def door_for(key_id: int) -> str:
+    """운영자·고객 작업 공간의 PC 문 열쇠. 서버의 PC 문 열쇠에서 만들어 낸다 — 장부에는 적어 두지 않는다.
+
+    사람마다 다르고, 한 사람의 열쇠로 남의 것을 알아낼 수 없다. 서버의 열쇠를 바꾸면 모두 함께 바뀐다.
+    """
+    pc = tokens()[1]
+    if not pc or not key_id:
+        return ""
+    made = hmac.new(pc.encode(), f"routine-hub pc door {int(key_id)}".encode(), hashlib.sha256).hexdigest()[:40]
+    return f"w{int(key_id)}-{made}"
+
+
+def store_for(key: str) -> Store | None:
+    """PC 문 열쇠 → 그 열쇠가 여는 장부. 맞는 것이 없으면 None(문이 없는 것처럼 답한다)."""
+    if _same(key, tokens()[1]):
+        return Store()
+    found = re.fullmatch(r"w(\d{1,9})-[0-9a-f]{40}", key or "")
+    if not found or not _same(key, door_for(int(found.group(1)))):
+        return None
+    return space.store_by_key(int(found.group(1)))
+
+
+def _saved(store: Store) -> None:
+    keep.save(store.path)
+    if store.pool:
+        keep.save(store.pool.path)
 
 
 def _same(given: str, token: str) -> bool:
@@ -85,19 +115,21 @@ def mount(app) -> None:
 
     @app.get("/hook/{key}/{what}", include_in_schema=False)
     def hook_get(key: str, what: str):
-        token = tokens()[1]
-        if not _same(key, token):
+        store = store_for(key)
+        if store is None:
             return reply(404)
-        status, kind, body = hook.handle(Store(), "GET", what, base=f"/hook/{token}")
+        status, kind, body = hook.handle(store, "GET", what, base=f"/hook/{key}")
+        if what in ("queue", "queue.json"):
+            _saved(store)                 # 다녀간 때를 남긴다
         return reply(status, body, kind)
 
-    def hook_do(what: str, raw: bytes, kind: str, token: str) -> Response:
+    def hook_do(store: Store, what: str, raw: bytes, kind: str, token: str) -> Response:
         try:
             data = hook.read_body(raw, kind)
         except StoreError as exc:
             return reply(400, str(exc), "text/plain; charset=utf-8")
-        status, out_kind, body = hook.handle(Store(), "POST", what, data)
-        keep.save()
+        status, out_kind, body = hook.handle(store, "POST", what, data)
+        _saved(store)
         if status == 200 and "json" not in kind and what != "tick":    # 폼(사람·브라우저 AI)에는 쪽지로 답한다
             first = html.escape((body.splitlines() or [""])[0])
             page = (f"<!doctype html><meta charset=utf-8><p>{first}</p>"
@@ -107,10 +139,10 @@ def mount(app) -> None:
 
     @app.post("/hook/{key}/{what}", include_in_schema=False)
     async def hook_post(key: str, what: str, request: Request):
-        token = tokens()[1]
-        if not _same(key, token):
+        store = store_for(key)
+        if store is None:
             return reply(404)
         raw = await body_of(request)
         if raw is None:
             return reply(413)
-        return await run_in_threadpool(hook_do, what, raw, request.headers.get("content-type", ""), token)
+        return await run_in_threadpool(hook_do, store, what, raw, request.headers.get("content-type", ""), key)

@@ -25,6 +25,15 @@ from routine_hub.tasks import ALWAYS_REVIEW, TASK_NAMES, split_tasks
 PRODUCT = Path(__file__).resolve().parents[1] / "products" / "routine-hub"
 
 
+@pytest.fixture(autouse=True)
+def server_ai(request, monkeypatch):
+    """옛 시험은 «서버가 AI 를 부르는» 길을 본다. 지금 기본은 PC 전용이라, `pc_only` 를 붙이지 않은 시험에서만 켠다."""
+    if "pc_mode" in request.fixturenames:
+        monkeypatch.delenv("ROUTINE_HUB_SERVER_AI", raising=False)
+    else:
+        monkeypatch.setenv("ROUTINE_HUB_SERVER_AI", "1")
+
+
 @pytest.fixture
 def store(tmp_path):
     return Store(tmp_path / "hub.db")
@@ -2145,3 +2154,180 @@ def test_홈의_첫_걸음이_연결_화면으로_이어진다(shop):
     home = boss.get(f"{BOSS}/home").text
     assert f'href="{BOSS}/connect"' in home and "connect#add" not in home and "[연결] 한 번" in home
     assert Store().settings()["usage_preset"] == "보통"                      # 한도는 기본 «보통»
+
+
+# ════════════════════════════════════════════════ PC 전용 — 일은 모두 내 PC 의 Aside 가 구독 계정으로 한다
+pc_only = pytest.mark.usefixtures("pc_mode")
+
+
+@pytest.fixture
+def pc_mode():
+    """이 시험은 PC 전용(기본값)으로 돈다 — 위의 `server_ai` 가 이 이름을 보고 스위치를 끈다."""
+PC_DOOR = "test-not-a-real-pc-door-000000000000"
+
+
+@pytest.fixture
+def pcsite(site, monkeypatch):
+    boss, enter, _ = site
+    fake = Fake()
+    monkeypatch.setattr(engines, "_http", fake)
+    monkeypatch.setenv("ROUTINE_HUB_HOOK_TOKEN", PC_DOOR)
+    _post(boss, BOSS, "clear_examples")
+    return boss, enter, fake
+
+
+@pc_only
+def test_PC_전용이_기본이고_서버는_AI_회사를_부르지_않는다(store):
+    fake = Fake()
+    assert not Store.server_ai()
+    store.add_provider("키 있는 AI", connect="api", tasks=["글쓰기"], env_key="X_KEY", model="m")
+    store.set_provider_key(1, REAL_LOOKING)
+    assert not store.has_ready_ai() and store.ranked("글쓰기") == []        # 키가 있어도 서버는 부르지 않는다
+    out = runner.connect_pc(store, "aside")
+    assert out["name"] == "Aside" and store.has_ready_ai()
+    assert all(store.pick(t) == "Aside" for t in TASK_NAMES)                 # Aside 하나면 무슨 일이든 받는다
+    got = runner.run_command(store, "인사말을 써 줘", "글쓰기", transport=fake)
+    assert got["status"] == "pc" and "내 PC 의 Aside 가 가져가면" in got["message"]
+    assert not fake.calls
+    job = store.pc_jobs()[0]
+    assert job["provider"] == "Aside" and "인사말을 써 줘" in job["body"]
+    done = runner.pc_done(store, job["id"], "안녕하세요, 반갑습니다.")
+    assert "승인함에 넣었습니다" in done["message"]
+    assert "AI" in store.approvals("draft")[0]["body"]                     # «AI 생성» 표시는 그대로 붙는다
+    assert store.calls_today("Aside") == 1                                   # 맡긴 횟수로 센다
+
+
+@pc_only
+def test_구독을_고르면_일마다_그_구독으로_나뉜다(store):
+    runner.connect_pc(store, "aside")
+    runner.connect_pc(store, "claude")
+    runner.connect_pc(store, "gemini")
+    assert store.pick("글쓰기") == "Claude" and store.pick("요약") == "Gemini"
+    assert store.ranked("글쓰기")[-1] == "Aside"                             # 고른 구독이 먼저, Aside 는 맨 뒤
+    runner.run_command(store, "소개 글", "글쓰기")
+    assert store.pc_jobs()[0]["provider"] == "Claude"
+
+
+@pc_only
+def test_여러_단계_루틴은_PC_가_결과를_돌려줄_때마다_다음_단계로_간다(store):
+    runner.connect_pc(store, "aside")
+    rid = store.add_routine("아침 글", cadence="manual", steps=[{"task": "웹사이트 조사", "prompt": "오늘 소식을 모아 줘"},
+                                              {"task": "글쓰기", "prompt": "모은 것으로 글을 써 줘"}])
+    first = runner.run_routine(store, rid, source="예약")
+    assert first["status"] == "pc" and len(store.pc_jobs()) == 1
+    assert runner.run_routine(store, rid, source="예약")["status"] == "skipped"      # PC 가 안 가져간 동안 쌓이지 않는다
+    assert store.runs(5)[0]["status"] == "missed" and len(store.pc_jobs()) == 1
+    one = store.pc_jobs()[0]
+    assert one["step"] == 1 and "오늘 소식을 모아 줘" in one["body"]
+    out = runner.pc_done(store, one["id"], "소식 세 가지: 가, 나, 다")
+    assert out["status"] == "pc" and "다음 단계" in out["message"]
+    two = store.pc_jobs()[0]
+    assert two["step"] == 2 and "소식 세 가지: 가, 나, 다" in two["body"]            # 앞 단계의 결과가 넘어간다
+    assert not store.approvals("draft")
+    end = runner.pc_done(store, two["id"], "완성한 글입니다.")
+    assert end["status"] == "ok" and "루틴이 끝났습니다" in end["message"]
+    body = store.approvals("draft")[0]["body"]
+    assert "1단계 · 웹사이트 조사" in body and "2단계 · 글쓰기" in body and "완성한 글입니다." in body
+    run = store.run(first["run_id"])
+    assert run["status"] == "ok" and run["provider"] == "Aside → Aside"
+
+
+@pc_only
+def test_PC_가_못_한_단계에서_루틴은_실패로_닫힌다(store):
+    runner.connect_pc(store, "aside")
+    rid = store.add_routine("주간 정리", cadence="manual", steps=[{"task": "요약", "prompt": "정리"}, {"task": "글쓰기", "prompt": "글"}])
+    first = runner.run_routine(store, rid, source="화면")
+    out = runner.pc_done(store, store.pc_jobs()[0]["id"], "로그인이 풀려 있음", ok=False)
+    assert out["status"] == "failed" and not store.pc_jobs()
+    run = store.run(first["run_id"])
+    assert run["status"] == "failed" and "PC 에서 하지 못함" in run["note"]
+    assert runner.run_routine(store, rid, source="화면")["status"] == "pc"           # 다시 시킬 수 있다
+
+
+@pc_only
+def test_PC_전용_연결_화면은_연결_한_번과_문구_복사뿐이다(pcsite):
+    boss, _, fake = pcsite
+    page = boss.get(f"{BOSS}/connect").text
+    assert "내 PC 의 Aside" in page and 'name="code"' not in page and "연결 코드 만들기" not in page
+    assert "API key" not in page and "Aside 루틴 문구 복사" not in page              # 연결 전에는 버튼 하나
+    assert "먼저 내 PC 의 Aside 를 연결해 주세요" in boss.get(f"{BOSS}/command").text
+    assert "err=" in _post(boss, BOSS, "command", text="안녕", task="글쓰기").headers["location"]
+    where = _post(boss, BOSS, "connect_pc", _back="connect", brand="aside").headers["location"]
+    assert "ok=" in where
+    page = boss.get(f"{BOSS}/connect").text
+    assert "Aside 루틴 문구 복사" in page and f"/hook/{PC_DOOR}/queue" in page
+    assert "대기 중 — 내 PC 가 아직 일을 가져간 적이 없어요" in page
+    assert "서버는 AI 회사를 직접 부르지 않습니다" in page and "어느 구독으로 시킬까요" in page
+    assert "err=" in _post(boss, BOSS, "connect", _back="connect", brand="claude", code=REAL_LOOKING_C).headers["location"]
+    assert not Store().provider_key(1) if Store().providers() else True
+    assert not fake.calls
+
+
+@pc_only
+def test_명령은_PC_를_기다렸다가_결과가_오면_답이_보인다(pcsite):
+    boss, _, fake = pcsite
+    _post(boss, BOSS, "connect_pc", _back="connect", brand="aside")
+    where = _post(boss, BOSS, "command", _back="command", text="가게 소개를 세 줄로", task="글쓰기").headers["location"]
+    assert "ok=" in where
+    page = boss.get(f"{BOSS}/command").text
+    assert "기다리는 일 1건" in page and "data-refresh=20" in page and "PC 를 기다리는 중" in page
+    assert "내 PC 가 일을 가져가지 않고 있어요" in page                              # 아직 한 번도 안 다녀갔다
+    queue = boss.get(f"/hook/{PC_DOOR}/queue.json").json()
+    job = queue["pc_jobs"][0]
+    assert job["account"] == "Aside" and "가게 소개를 세 줄로" in job["instructions"]
+    sent = boss.post(f"/hook/{PC_DOOR}/pc_done", data={"id": job["id"], "result": "작지만 따뜻한 가게입니다."})
+    assert sent.status_code == 200
+    page = boss.get(f"{BOSS}/command").text
+    assert "작지만 따뜻한 가게입니다." in page and "data-refresh" not in page and "끝남" in page
+    assert "내 PC 가 일을 가져가지 않고 있어요" not in page
+    assert "연결됨 — 내 PC 가 방금 일을 가져갔어요" in boss.get(f"{BOSS}/connect").text
+    assert not fake.calls
+
+
+@pc_only
+def test_작업_공간마다_PC_문이_따로이고_남의_일은_보이지_않는다(pcsite):
+    from routine_hub import mount
+    boss, enter, fake = pcsite
+    operator, op_id = enter("학원", role="admin")
+    guest, guest_id = enter("수강생", issued_by=op_id)
+    other, other_id = enter("다른 수강생", issued_by=op_id)
+    assert "ok=" in _post(operator, DOOR, "connect_pc", _back="connect", brand="aside").headers["location"]
+    op_door, guest_door, other_door = (mount.door_for(n) for n in (op_id, guest_id, other_id))
+    assert len({PC_DOOR, op_door, guest_door, other_door}) == 4
+    assert f"/hook/{op_door}/queue" in operator.get(f"{DOOR}/connect").text
+    home_page = guest.get(f"{DOOR}/home").text                                       # 고객은 홈에서 자기 PC 를 붙인다
+    assert "내 PC 연결" in home_page and f"/hook/{guest_door}/queue" in home_page
+    assert op_door not in home_page and PC_DOOR not in home_page
+    assert guest.get(f"{DOOR}/connect").status_code == 303                           # 연결 화면은 여전히 없다
+    assert "ok=" in _post(guest, DOOR, "command", _back="command", text="자기소개서 첫 문단", task="글쓰기").headers["location"]
+    assert "ok=" in _post(operator, DOOR, "command", _back="command", text="수업 공지", task="글쓰기").headers["location"]
+    mine = boss.get(f"/hook/{guest_door}/queue.json").json()["pc_jobs"]
+    assert [j["instructions"].count("자기소개서 첫 문단") for j in mine] == [1]      # 자기 일만
+    theirs = boss.get(f"/hook/{op_door}/queue.json").json()["pc_jobs"]
+    assert len(theirs) == 1 and "수업 공지" in theirs[0]["instructions"]
+    assert boss.get(f"/hook/{PC_DOOR}/queue.json").json()["pc_jobs"] == []           # 사장님 문에는 아무것도 없다
+    assert boss.get(f"/hook/{other_door}/queue.json").status_code == 404             # 한 번도 안 들어온 사람은 문도 없다
+    other.get(f"{DOOR}/home")
+    assert boss.get(f"/hook/{other_door}/queue.json").json()["pc_jobs"] == []
+    assert boss.get(f"/hook/w{guest_id}-{'0' * 40}/queue.json").status_code == 404   # 지어낸 열쇠
+    assert boss.get(f"/hook/w999999-{'0' * 40}/queue.json").status_code == 404
+    done = boss.post(f"/hook/{guest_door}/pc_done", data={"id": mine[0]["id"], "result": "저는 꾸준한 사람입니다."})
+    assert done.status_code == 200
+    assert "저는 꾸준한 사람입니다." in guest.get(f"{DOOR}/command").text
+    assert "저는 꾸준한 사람입니다." not in operator.get(f"{DOOR}/command").text
+    assert "연결됨" in guest.get(f"{DOOR}/home").text
+    assert not fake.calls
+
+
+@pc_only
+def test_깨우기도_PC_전용에서는_AI_를_부르지_않고_할_일만_남긴다(pcsite):
+    from routine_hub import schedule
+    boss, _, fake = pcsite
+    _post(boss, BOSS, "connect_pc", _back="connect", brand="aside")
+    store = Store()
+    rid = store.add_routine("매일 요약", cadence="daily", at="08:00", steps=[{"task": "요약", "prompt": "어제 일을 요약"}])
+    day = schedule.now().replace(hour=8, minute=0, second=0, microsecond=0)
+    store.set_setting("last_tick", (day - schedule.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M"))
+    done = runner.tick(store, at=day + schedule.timedelta(minutes=1), transport=fake)
+    assert [d["status"] for d in done] == ["pc"] and len(store.pc_jobs()) == 1
+    assert store.pc_jobs()[0]["routine_id"] == rid and not fake.calls

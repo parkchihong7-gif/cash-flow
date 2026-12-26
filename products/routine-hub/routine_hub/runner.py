@@ -62,7 +62,7 @@ def lineup(store: Store, task: str, chosen: str = "") -> list[dict]:
 
 
 def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=None,
-             outputs: Path | None = None, search: bool = False) -> dict:
+             outputs: Path | None = None, search: bool = False, link: dict | None = None) -> dict:
     """한 단계를 해 본다. 기록은 하지 않는다 — 부른 쪽(명령·루틴)이 한다.
 
     돌려주는 것: {status: ok|pc|failed, provider, result, note, tokens_in, tokens_out, cost}
@@ -78,6 +78,11 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
     if not queue:
         return {"status": "failed", "provider": "", "result": "",
                 "note": f"«{task}» 을 맡을 AI 가 없습니다", "tokens_in": 0, "tokens_out": 0, "cost": 0}
+    if not store.server_ai():
+        queue = [p for p in queue if p["connect"] == "pc"]       # 서버는 AI 회사를 부르지 않는다
+        if not queue:
+            return {"status": "failed", "provider": "", "result": "",
+                    "note": "먼저 «연결» 에서 내 PC 의 Aside 를 연결해 주세요", "tokens_in": 0, "tokens_out": 0, "cost": 0}
     if task == "동영상" and all(p["connect"] == "api" for p in queue):
         return {"status": "failed", "provider": queue[0]["name"], "result": "",
                 "note": "동영상은 아직 서버에서 만들지 않습니다. «PC 에서 실행» AI 에 맡겨 주세요",
@@ -86,9 +91,15 @@ def _attempt(store: Store, text: str, task: str, chosen: str = "", *, transport=
     for provider in queue:
         name = provider["name"]
         if provider["connect"] == "pc":
-            # 서버가 못 부르는 계정이다. 할 일로 적어 두면 사장님 PC 의 Aside·확장 프로그램이 가져간다.
+            # 서버가 못 부르는 계정이다. 할 일로 적어 두면 내 PC 의 Aside 가 가져간다.
+            if not store.server_ai():                 # PC 전용 — 맡긴 횟수로 한도를 센다
+                full = store.blocked_by_limit(provider)
+                if full:
+                    skipped.append(f"{name}: {full}")
+                    continue
+                store.count_call(name)
             job = store.add_pc_job(text.splitlines()[0][:120], f"{system_prompt(provider, task)}\n\n{text[:20000]}",
-                                   task=task, provider=name)
+                                   task=task, provider=name, **(link or {}))
             return {"status": "pc", "provider": name, "result": "",
                     "note": "; ".join(skipped + [f"{name}: PC 할 일 {job}번으로 남김"]),
                     "tokens_in": 0, "tokens_out": 0, "cost": 0}
@@ -153,7 +164,8 @@ def run_command(store: Store, text: str, task: str, chosen: str = "", *, source:
     if got["status"] == "pc":
         run_id = store.add_run(text, source=source, provider=name, status="pc", note=note)
         return {"status": "pc", "provider": name, "run_id": run_id,
-                "message": f"{name} 은 PC 에서 실행하는 계정이라 «PC 할 일» 로 남겼습니다"}
+                "message": (f"{name} 에게 맡겼어요. 내 PC 의 Aside 가 가져가면 답이 «명령» 화면과 기록에 나옵니다"
+                            if not store.server_ai() else f"{name} 은 PC 에서 실행하는 계정이라 «PC 할 일» 로 남겼습니다")}
     if got["status"] == "failed":
         run_id = store.add_run(text, source=source, provider=name, status="failed", seconds=seconds, note=note)
         return {"status": "failed", "provider": "", "run_id": run_id,
@@ -181,6 +193,8 @@ def pc_done(store: Store, job_id: int, result: str = "", *, ok: bool = True) -> 
     if ok and not result:
         raise StoreError("결과가 비어 있습니다. 한 줄이라도 적어 주세요")
     job = store.finish_pc_job(job_id, ok=ok, result=result)
+    if job.get("run_id") and job.get("routine_id"):   # 루틴의 한 단계 — 그 실행을 이어 간다
+        return _resume(store, job, result, ok)
     if not ok:
         store.add_run(job["title"], routine_id=job["routine_id"], source="PC", provider=job["provider"],
                       status="failed", note=result or "PC 에서 하지 못함")
@@ -195,6 +209,25 @@ def pc_done(store: Store, job_id: int, result: str = "", *, ok: bool = True) -> 
         notify.send(store, f"✅ PC 할 일 {job_id}번이 끝나 승인함에 들어왔습니다 — {job['title'][:80]}")
         return {"status": "ok", "message": f"PC 할 일 {job_id}번을 받았습니다 · 승인함에 넣었습니다"}
     return {"status": "ok", "message": f"PC 할 일 {job_id}번을 받았습니다 · 실행 기록에 남겼습니다"}
+
+
+def _resume(store: Store, job: dict, result: str, ok: bool) -> dict:
+    """PC 가 루틴의 한 단계를 끝냈다. 못 했으면 그 실행을 실패로 닫고, 했으면 다음 단계부터 이어서 돈다."""
+    import json
+    n = job["step"]
+    if not ok:
+        store.finish_run(job["run_id"], status="failed", note=f"{n}단계({job['task']})를 PC 에서 하지 못함 — {result[:200]}")
+        notify.send(store, f"⚠ «{job['title'][:60]}» {n}단계를 PC 에서 하지 못했습니다 — {result[:200] or '까닭 없음'}")
+        return {"status": "failed", "message": f"PC 할 일 {job['id']}번을 «못 함» 으로 적었습니다"}
+    try:
+        routine = store.routine(job["routine_id"])
+    except StoreError:
+        store.finish_run(job["run_id"], status="failed", note="루틴이 지워져 이어 가지 못함")
+        return {"status": "failed", "message": "그 루틴이 지워져 이어 가지 못했습니다"}
+    done = json.loads(job.get("so_far") or "[]") + [{"task": job["task"], "provider": job["provider"], "result": result}]
+    out = _advance(store, routine, job["run_id"], n + 1, done, source="PC")
+    tail = {"ok": "루틴이 끝났습니다", "pc": "다음 단계를 «PC 할 일» 로 남겼습니다"}.get(out["status"], "다음 단계에서 멈췄습니다")
+    return {"status": out["status"], "message": f"PC 할 일 {job['id']}번을 받았습니다 · {tail}"}
 
 
 # ════════════════════════════════════════════════ 웹 명령
@@ -304,16 +337,31 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
     """루틴 하나를 처음부터 끝까지. 단계는 차례로 돌고, **앞 단계의 결과가 다음 단계로 넘어간다.**
 
     한 단계라도 막히면 거기서 멈춘다. 반쪽짜리 결과로 다음 단계를 돌리면 틀린 글이 나온다.
+    PC 에 맡긴 단계는 거기서 기다리고, 결과가 돌아오면(`pc_done`) 다음 단계부터 이어서 돈다.
     """
     routine = store.routine(routine_id)
     if store.is_running(routine_id):
         return {"status": "skipped", "run_id": None, "message": f"«{routine['name']}» 은 이미 도는 중입니다"}
+    if store.waiting_on_pc(routine_id):               # PC 가 꺼져 있는 동안 같은 일이 쌓이지 않게
+        if source == "예약":
+            store.add_run(routine["name"], routine_id=routine_id, source=source, status="missed",
+                          note="내 PC 가 앞의 일을 아직 가져가지 않아 건너뜀")
+        return {"status": "skipped", "run_id": None,
+                "message": f"«{routine['name']}» — 내 PC 가 앞의 일을 아직 가져가지 않아 이번은 건너뜁니다"}
     run_id = store.add_run(routine["name"], routine_id=routine_id, source=source, status="running")
+    return _advance(store, routine, run_id, 1, [], source=source, transport=transport, outputs=outputs,
+                    fetcher=fetcher)
+
+
+def _advance(store: Store, routine: dict, run_id: int, start: int, done: list, *, source: str = "예약",
+             transport=None, outputs: Path | None = None, fetcher=None) -> dict:
+    """`start` 번째 단계부터 끝까지. `done` 은 앞 단계들의 [{task, provider, result}]."""
+    routine_id = routine["id"]
     started = time.monotonic()
-    who: list[str] = []
+    who: list[str] = [d["provider"] for d in done]
     notes: list[str] = []
-    parts: list[str] = []
-    carried = ""
+    parts: list[str] = [f"## {i}단계 · {d['task']} ({d['provider']})\n{d['result']}" for i, d in enumerate(done, 1)]
+    carried = done[-1]["result"] if done else ""
     tokens_in = tokens_out = 0
     cost = 0.0
     last_task = last_prompt = ""
@@ -322,6 +370,9 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
     n, task = 0, ""
     try:
         for n, step in enumerate(routine["step_list"], 1):
+            if n < start:
+                last_task, last_prompt = STEP_ALIAS.get(step["task"], step["task"]), (step.get("prompt") or step["task"]).strip()
+                continue
             task = step["task"]
             ask_text = (step.get("prompt") or task).strip()
             if task == WATCH:
@@ -336,7 +387,8 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
             task = STEP_ALIAS.get(task, task)
             if carried:
                 ask_text += "\n\n[앞 단계에서 넘어온 것]\n" + carried[:12000]
-            got = _attempt(store, ask_text, task, step.get("provider") or "", transport=transport, outputs=outputs)
+            got = _attempt(store, ask_text, task, step.get("provider") or "", transport=transport, outputs=outputs,
+                           link={"routine_id": routine_id, "run_id": run_id, "step": n, "so_far": done})
             if got["provider"]:
                 who.append(got["provider"])
             if got["note"]:
@@ -347,9 +399,10 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
             last_task, last_prompt = task, (step.get("prompt") or task).strip()
             if got["status"] != "ok":
                 status = got["status"]
-                notes.append(f"{n}단계({task})에서 멈춤")
+                notes.append(f"{n}단계({task})에서 " + ("내 PC 를 기다림" if status == "pc" else "멈춤"))
                 break
             carried = got["result"]
+            done = done + [{"task": task, "provider": got["provider"], "result": got["result"]}]
             parts.append(f"## {n}단계 · {task} ({got['provider']})\n{got['result']}")
     except (web.WebError, StoreError) as exc:
         status = "failed"
@@ -360,13 +413,13 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
     seconds = time.monotonic() - started
     result = _marked(store, "\n\n".join(parts)) if parts else ""
     store.finish_run(run_id, status=status, seconds=seconds, provider=" → ".join(who),
-                     note="; ".join(notes), result=result, tokens_in=tokens_in, tokens_out=tokens_out,
-                     cost_won=cost)
+                     note="; ".join(notes), result=result if status != "pc" else "", tokens_in=tokens_in,
+                     tokens_out=tokens_out, cost_won=cost)
     if quiet:
         message = f"«{routine['name']}» — 바뀐 곳이 없어 조용히 끝냈습니다"
     elif status == "ok":
         if routine["needs_approval"]:
-            title = f"{routine['name']} · {store.runs(1)[0]['started']}"
+            title = f"{routine['name']} · {store.run(run_id)['started']}"
             store.add_approval(title, result, routine_id=routine_id, provider=" → ".join(who),
                                task=last_task, prompt=last_prompt)
             message = f"«{routine['name']}» 끝 ({seconds:.0f}초) · 승인함에 넣었습니다"
@@ -376,7 +429,7 @@ def run_routine(store: Store, routine_id: int, *, source: str = "예약", transp
         message = f"«{routine['name']}» — PC 에서 할 단계가 있어 «PC 할 일» 로 남겼습니다"
     else:
         message = f"«{routine['name']}» 실패 — " + "; ".join(notes)
-    if not quiet and source != "화면":        # 화면에서 누른 것은 사장님이 보고 계신다
+    if not quiet and source != "화면" and not (status == "pc" and not store.server_ai()):   # PC 전용에서 «기다림» 은 알리지 않는다
         notify.send(store, {"ok": "✅ ", "pc": "🖥 "}.get(status, "⚠ ") + message)
     return {"status": status, "run_id": run_id, "message": message}
 
@@ -633,12 +686,13 @@ def connect_pc(store: Store, brand_key: str) -> dict:
     """구독 계정 — 서버가 부르지 않고, 내 PC 의 Aside 가 일을 가져가서 한다."""
     from .catalog import BRANDS
     brand = BRANDS.get(brand_key)
-    if brand is None or brand.key in ("other", "nanobanana"):
+    if brand is None or brand.key == "other":
         raise StoreError("어떤 AI 인지 골라 주세요")
     row = _row_for(store, brand, "pc")
     if row is None or row["example"]:
+        tasks = list(TASK_NAMES) if brand.key == "aside" else list(brand.tasks)     # Aside 는 무엇이든 받는다
         pid = store.add_provider(_free_name(store, brand.name, "구독"), connect="pc", vendor=brand.name,
-                                 tasks=list(brand.tasks), brand=brand.key, link=brand.link)
+                                 tasks=tasks, brand=brand.key, link=brand.link)
     else:
         pid = row["id"]
     store.set_provider_status(pid, "pc", "")

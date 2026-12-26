@@ -240,6 +240,8 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
 
     # ── 연결 (사장님·운영자)
     if action == "connect":
+        if not store.server_ai():
+            raise StoreError("서버는 AI 회사를 직접 부르지 않게 해 두었습니다. 내 PC 의 Aside 로 연결해 주세요")
         if _on(form.get("clear_examples")):
             store.clear_examples()
         out = runner.connect(store, str(form.get("brand") or ""), str(form.get("code") or ""),
@@ -255,9 +257,11 @@ def _act(who: Who, store: Store, action: str, form: dict, customers: list) -> st
             return f"saved={out['name']} 연결됐어요. 지금부터 {words}에 쓰입니다\ntry={(best or tasks)[0]}"
         return f"saved={out['name']} 연결됐어요. 다른 AI 가 막히면 대신 일합니다\ntry=단순 정보 확인"
     if action == "connect_pc":
-        if who.role != OWNER:
+        if store.server_ai() and who.role != OWNER:
             raise StoreError("구독 계정 연결은 사장님 작업 공간에서만 됩니다")
         out = runner.connect_pc(store, str(form.get("brand") or ""))
+        if str(form.get("brand")) == "aside":
+            return "saved=연결했어요. 이제 아래 문구를 복사해 Aside 에 루틴으로 붙여 넣으면 끝입니다"
         return (f"saved={out['name']} 을(를) 내 PC 의 Aside 로 연결했어요. Aside 가 한 번 다녀가면 «연결됨» 으로 바뀝니다")
     if action == "provider_check":
         out = runner.check_provider(store, _id(form))
@@ -377,6 +381,10 @@ def register(app) -> None:
         if is_door:
             if who.role == OPERATOR:
                 ctx.keys_url = f"/c/{PROGRAM}/t/keys"
+            if not who.preview:           # 운영자·고객도 자기 PC 의 Aside 가 자기 작업 공간의 일만 가져간다
+                from . import mount
+                mine = mount.door_for(who.key_id)
+                ctx.doors = {"hook": f"{root}/hook/{mine}/queue" if mine and root else ""}
         elif who.role == OWNER and not who.preview:
             from . import mount
             mcp, hook = mount.tokens()
@@ -475,4 +483,4 @@ def register(app) -> None:
             who = door(request)
         except Denied:
             return to_door()
-        return page(who, DOOR_BASE, True, name, ok, err, "", warn, asked(request))
+        return page(who, DOOR_BASE, True, name, ok, err, root_of(request), warn, asked(request))

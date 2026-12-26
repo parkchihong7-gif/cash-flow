@@ -132,6 +132,7 @@ var pl=$('#providers');if(pl){var pre=JSON.parse(pl.dataset.prefixes||'[]');
       if(me&&me.close)me.close();if(to.showModal)to.showModal();else to.setAttribute('open','');ti.dispatchEvent(new Event('input'));ti.focus()});
     box.appendChild(t);box.appendChild(go);box.classList.remove('hide')})})}
 // 누르면 «…하는 중» — 두 번 눌리지 않게
+(function(){var w=$('[data-refresh]');if(!w)return;setTimeout(function(){var t=$('#cmdtext');if((t&&t.value.trim())||$('dialog[open]')){return}location.reload()},(+w.dataset.refresh||20)*1000)})();
 $$('form[data-busy]').forEach(function(f){f.addEventListener('submit',function(){var b=$('button.primary',f);if(b){b.textContent=f.dataset.busy;b.classList.add('busy')}})});
 // 루틴 만들기: 템플릿을 고르면 단계가 채워진다
 var rt=$('#newroutine');if(rt){$$('input[name=tmpl]',rt).forEach(function(r){r.addEventListener('change',function(){

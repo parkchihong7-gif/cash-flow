@@ -99,6 +99,10 @@ MIGRATIONS = [
     ("providers", "link", "TEXT DEFAULT ''"),
     ("providers", "quota_seen", "TEXT DEFAULT ''"),
     ("providers", "task_models", "TEXT DEFAULT ''"),   # 일 → 모델(JSON). 연결할 때 그 회사 목록에서 자동으로 고른다
+    # PC 전용 — 루틴의 몇 번째 단계인지, 어느 실행에 딸렸는지, 앞 단계까지의 결과(JSON)
+    ("pc_jobs", "run_id", "INTEGER"),
+    ("pc_jobs", "step", "INTEGER DEFAULT 0"),
+    ("pc_jobs", "so_far", "TEXT DEFAULT ''"),
     ("providers", "quota_at", "TEXT DEFAULT ''"),
 ]
 
@@ -437,12 +441,22 @@ class Store:
             return True
         return bool(provider.get("env_key") and os.environ.get(provider["env_key"]))
 
+    @staticmethod
+    def server_ai() -> bool:
+        """서버가 AI 회사를 직접 부르는가. **기본은 아니다** — 일은 모두 내 PC 의 Aside 가 구독 계정으로 한다.
+
+        서버 설정 `ROUTINE_HUB_SERVER_AI=1` 일 때만 켜진다(화면에는 스위치가 없다). 켜면 쓴 만큼 돈이 든다.
+        """
+        return os.environ.get("ROUTINE_HUB_SERVER_AI", "").strip() == "1"
+
     def candidates(self) -> list[dict]:
         """담당 후보. 진짜 AI 가 하나라도 있으면 **예시 AI 는 뺀다.** 일할 수 있는 AI 가 먼저 온다.
 
         먼저 등록했다는 까닭만으로 키 없는 예시가 일을 받으면, 방금 키를 넣은 진짜 AI 가 놀게 된다.
         """
         rows = self.providers(only_enabled=True)
+        if not self.server_ai():
+            rows = [r for r in rows if r["connect"] == "pc"]      # 서버는 부르지 않는다 — PC 가 하는 계정만
         if any(not r["example"] for r in rows):
             rows = [r for r in rows if not r["example"]]
         return sorted(rows, key=lambda r: not self.can_work(r))      # 안정 정렬 — 같은 쪽 안에서는 등록 순서
@@ -460,7 +474,8 @@ class Store:
 
     def ready(self, provider: dict) -> bool:
         """서버가 지금 바로 부를 수 있는가 — 연결 코드가 있고, 연결에 실패한 상태가 아니다."""
-        return provider["connect"] == "api" and self.can_work(provider) and provider["status"] != "failed"
+        return (self.server_ai() and provider["connect"] == "api" and self.can_work(provider)
+                and provider["status"] != "failed")
 
     def ranked(self, task: str) -> list[str]:
         """이 일을 맡을 차례. 바로 부를 수 있는 회사가 먼저(일마다 추천 순서), 그다음 내 PC 구독, 마지막이 막힌 회사."""
@@ -477,8 +492,7 @@ class Store:
 
     def has_ready_ai(self) -> bool:
         """진짜 AI 가 하나라도 쓸 수 있게 연결돼 있는가. 없으면 화면이 «먼저 연결» 을 안내한다."""
-        return any(not p["example"] and (self.ready(p) or p["connect"] == "pc")
-                   for p in self.providers(only_enabled=True))
+        return any(not p["example"] and (self.ready(p) or p["connect"] == "pc") for p in self.candidates())
 
     def set_models(self, provider_id: int, model: str, by_task: dict) -> None:
         """연결할 때 고른 모델을 적어 둔다. 연결 상태는 건드리지 않는다."""
@@ -733,11 +747,21 @@ class Store:
 
     # ───────────────────────────────────────────── PC 에서 할 일
     def add_pc_job(self, title: str, body: str, *, task: str = "", provider: str = "",
-                   routine_id: int | None = None) -> int:
+                   routine_id: int | None = None, run_id: int | None = None, step: int = 0,
+                   so_far: list | None = None) -> int:
         with self._db() as db:
             return db.execute(
-                "INSERT INTO pc_jobs(title,body,task,provider,routine_id,created) VALUES(?,?,?,?,?,?)",
-                ((title or "PC 할 일").strip()[:200], body, task, provider, routine_id, _now())).lastrowid
+                "INSERT INTO pc_jobs(title,body,task,provider,routine_id,created,run_id,step,so_far) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                ((title or "PC 할 일").strip()[:200], body, task, provider, routine_id, _now(), run_id, step,
+                 json.dumps(so_far or [], ensure_ascii=False))).lastrowid
+
+    def waiting_on_pc(self, routine_id: int) -> bool:
+        """이 루틴이 PC 에 맡긴 일이 아직 안 돌아왔는가."""
+        return bool(self._rows("SELECT 1 FROM pc_jobs WHERE routine_id=? AND status='todo' LIMIT 1", routine_id))
+
+    def recent_pc_jobs(self, limit: int = 6) -> list[dict]:
+        return self._rows("SELECT * FROM pc_jobs ORDER BY id DESC LIMIT ?", limit)
 
     def pc_jobs(self, status: str | None = "todo") -> list[dict]:
         if status:

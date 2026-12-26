@@ -95,14 +95,23 @@ def all_stores() -> list[Store]:
     stores = [Store()]
     folder = ws_dir()
     if folder.is_dir():
-        for path in sorted(folder.glob("k*.db")):
-            tags = Store(path).settings()
-            if tags.get("ws_role") == CLIENT:
-                tenant = int(tags.get("ws_tenant") or 0)
-                stores.append(Store(path, pool=tenant_store(tenant), member=int(tags.get("ws_key") or 0)))
-            else:
-                stores.append(Store(path))
+        stores += [_from_file(path) for path in sorted(folder.glob("k*.db"))]
     return stores
+
+
+def _from_file(path: Path) -> Store:
+    """장부 파일에 적어 둔 꼬리표로 그 사람의 장부를 연다(고객이면 빌려 쓸 장부를 물려서)."""
+    tags = Store(path).settings()
+    if tags.get("ws_role") == CLIENT:
+        tenant = int(tags.get("ws_tenant") or 0)
+        return Store(path, pool=tenant_store(tenant), member=int(tags.get("ws_key") or 0))
+    return Store(path)
+
+
+def store_by_key(key_id: int) -> Store | None:
+    """1차키 번호로 그 작업 공간의 장부. 한 번도 들어온 적이 없으면 없다."""
+    path = ws_path(key_id)
+    return _from_file(path) if path.is_file() else None
 
 
 def tick_all(**kw) -> list[dict]:

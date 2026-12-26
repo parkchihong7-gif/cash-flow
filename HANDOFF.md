@@ -99,6 +99,13 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   3단계 마법사·`provider_add`·`provider_key`·`take_duty` 는 지움. 2번 단가표는 조사하지 않기로 함(사장님).
   **하지 않은 것**: Gemini 를 서비스 계정(Vertex)으로 키 없이 — API 사용 설정·권한 부여가 필요하고 여기서 확인할 수 없어 보류.
   **미확인**: 진짜 연결 코드로의 호출, 회사별 실제 모델 목록에서의 고르기, Perplexity 의 모델 목록 주소, 만드는 화면 주소 5곳.
+  **PC 전용으로 바꿈(2026-12-26, 사장님 «API 비용을 쓸 수 없다, 구독만»)**: 기본은 서버가 AI 회사를 부르지 않는다
+  (`Store.server_ai()` — 서버 설정 `ROUTINE_HUB_SERVER_AI=1` 일 때만 옛 길, 화면 스위치 없음, 옛 시험은 이 값을 켜고 돈다).
+  일은 모두 `pc_jobs` 쪽지 → 내 PC 의 Aside 가 `/hook/<열쇠>/queue` 에서 가져가 구독으로 처리 → `pc_done`.
+  루틴은 단계마다 쪽지(`pc_jobs.run_id/step/so_far`), 결과가 오면 `runner._resume` → `_advance` 로 이어 돈다.
+  작업 공간마다 PC 문이 따로(`mount.door_for` — 서버 PC 문 열쇠에서 만들어 냄, 장부에 안 적음), 고객은 홈의 «내 PC 연결».
+  연결 화면은 `views.pc_connect`, 명령의 «기다리는 일» 은 `views.waiting_card`(20초마다 새로 고침). 시험 185개.
+  **Aside 가 정해 줄 것(아직 못 받음)**: 되풀이 간격, 한 번에 몇 개(지금 문구는 3개), 그림 결과 넘기는 법(지금은 글만).
   다음은 8단계(Cloud Run·휴대폰 화면·사용법). **먼저 물을 것**: Cloud Run 은 포트 하나라 문 둘(`/mcp`, `/hook`)과
   깨우기를 대시보드에 얹어야 함 → 공용 `dashboard/`·`deploy/` 수정. 클라우드에서 깨우기를 부를 HTTP 문은 8단계(공용 수정 필요 — 먼저 묻기). 단계표는 `routine_hub/stages.py` 와 그 문서. 원본은 `src/page.txt`, `src/rounds/*.txt`.
 - 규칙: CLAUDE.md 10장.

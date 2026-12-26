@@ -18,8 +18,8 @@ from .space import CLIENT, OWNER, Who
 from .store import APPROVAL_STATUS, MEMBER_PRESETS, RUN_STATUS, USAGE_PRESETS, Store
 from .tasks import ALWAYS_REVIEW, STEP_NAMES, TASK_NAMES
 
-VERSION = "2.1"
-NEWS = "AI 연결이 쉬워졌습니다 — [연결] 을 누르고 한 번 붙여 넣으면 바로 쓰입니다."
+VERSION = "3.0"
+NEWS = "이제 구독 계정만 씁니다 — 일은 내 PC 의 Aside 가 하고, 추가 비용이 없습니다."
 
 
 @dataclass
@@ -145,10 +145,17 @@ def layout(ctx: Ctx, page: str, inner: str) -> str:
         banners.append(f'<div class="banner bad" role="alert">⚠ {e(ctx.err)}</div>')
     if page in ("command", "routines") and not who.preview and not ctx.store.has_ready_ai():
         if who.can_manage:
-            banners.append(f'<div class="banner info">🔌 <span class="grow"><b>먼저 AI 를 연결해 주세요.</b> '
+            what = "먼저 AI 를 연결해 주세요." if Store.server_ai() else "먼저 내 PC 의 Aside 를 연결해 주세요."
+            banners.append(f'<div class="banner info">🔌 <span class="grow"><b>{what}</b> '
                            f'연결하면 바로 쓸 수 있습니다.</span><a class="btn sm primary" href="{ctx.base}/connect">연결하기</a></div>')
         else:
             banners.append('<div class="banner info">🔌 아직 쓸 수 있는 AI 가 없어요. 이용 권한을 주신 분께 알려 주세요.</div>')
+    if (page in ("command", "routines", "home") and not who.preview and not Store.server_ai()
+            and ctx.store.has_ready_ai() and runner.pc_state(ctx.store)[0] != "ok"):
+        where = f'<a class="btn sm" href="{ctx.base}/connect">연결 보기</a>' if who.can_manage else \
+            f'<a class="btn sm" href="{ctx.base}/home#mypc">내 PC 연결 보기</a>'
+        banners.append('<div class="banner warn">🖥 <span class="grow"><b>내 PC 가 일을 가져가지 않고 있어요.</b> '
+                       f'PC 와 Aside 가 켜져 있을 때만 일이 처리됩니다.</span>{where}</div>')
     if ctx.ok:
         go = ""
         if page == "connect" and ctx.q.get("try") in TASK_NAMES:
@@ -242,10 +249,14 @@ def home(ctx: Ctx) -> str:
         out.append(f'<div class="card"><div class="row"><h2 class="grow" style="margin:0">처음이신가요? 세 걸음이면 됩니다</h2>'
                    f'{close}</div>{rows}</div>')
 
+    if not who.can_manage and not who.preview and not Store.server_ai():
+        out.append(my_pc_card(ctx))
     if who.can_manage:
         people = len(ctx.customers)
+        lend = "정해 둔 이용 한도 안에서 내 AI 를 씁니다" if Store.server_ai() else \
+            "일은 고객 자기 PC 의 Aside 가 고객 자기 구독으로 합니다(정해 둔 이용 한도 안에서)"
         out.append(f'<div class="card"><div class="row"><div class="grow"><h2 style="margin:0">고객 {people}명</h2>'
-                   f'<p class="help">고객마다 작업 공간이 따로이고, 정해 둔 이용 한도 안에서 내 AI 를 씁니다.</p></div>'
+                   f'<p class="help">고객마다 작업 공간이 따로이고, {lend}.</p></div>'
                    f'<a class="btn" href="{ctx.base}/members">고객·한도 보기</a></div></div>')
     return "".join(out)
 
@@ -295,6 +306,7 @@ def command(ctx: Ctx) -> str:
                    f'<span class="badge">{e(latest["provider"] or "—")}</span></div>'
                    f'<p class="help">{e(latest["title"][:120])}</p>{render_text(latest["result"])}'
                    f'<a class="btn sm" href="{ctx.base}/records">기록 전체 보기</a></div>')
+    out.insert(1, waiting_card(ctx))
     pages = store.pages()
     if pages:
         rows = ""
@@ -660,12 +672,13 @@ def claude_card(ctx: Ctx) -> str:
         + f'<div class="todo" style="margin:8px 0">{says}</div>'
         '<p class="help">Claude 로는 승인·지우기·설정 변경을 못 합니다. 승인은 이 화면에서 사람이 합니다. '
         '연결 주소는 비밀번호와 같으니 다른 곳에 붙이지 마세요.</p>'
-        '<h2 style="margin-top:18px">Aside 가 내 PC 에서 일을 가져가게 하기</h2>'
-        '<p class="help">Aside 루틴을 <b>하나만</b> 만들고 아래 문구를 붙여 넣으면, 승인한 글과 구독 계정 일을 가져가서 해 줍니다.</p>'
-        f'<textarea class="hide" id="asidetext">{e(aside_text(hook))}</textarea>'
-        '<button type="button" class="btn" data-copy="#asidetext">Aside 루틴 문구 복사</button>'
-        f'{no_hook}'
-        '<details style="margin-top:12px"><summary>자세히 (서버 관리자용)</summary>'
+        + ("" if not Store.server_ai() else
+           '<h2 style="margin-top:18px">Aside 가 내 PC 에서 일을 가져가게 하기</h2>'
+           '<p class="help">Aside 루틴을 <b>하나만</b> 만들고 아래 문구를 붙여 넣으면, 승인한 글과 구독 계정 일을 가져가서 해 줍니다.</p>'
+           f'<textarea class="hide" id="asidetext">{e(aside_text(hook))}</textarea>'
+           '<button type="button" class="btn" data-copy="#asidetext">Aside 루틴 문구 복사</button>'
+           f'{no_hook}')
+        + '<details style="margin-top:12px"><summary>자세히 (서버 관리자용)</summary>'
         '<p class="small">연결 주소는 서버의 문 열쇠 두 개로 만들어집니다(클라우드: <code>bash deploy/루틴허브.sh</code>, '
         '다시 보기 <code>bash deploy/루틴허브.sh 주소</code>). Claude 연결 문은 MCP 규격이고 도구는 11개입니다: '
         '상태 보기, AI 목록, 루틴 목록·만들기·켜고 끄기·지금 돌리기, 명령, 웹 명령, 승인함 보기, 발행 대기 보기, 실행 기록. '
@@ -677,7 +690,7 @@ def aside_text(hook: str) -> str:
     return ("아래 주소를 열어 쪽지를 읽으세요. " + (hook or "[PC 문 주소]") + "\n"
             "1) «발행할 글» 이 있으면 위에서부터 하나만 내 블로그에 새 글로 올립니다. 제목과 본문은 쪽지에 적힌 그대로 씁니다. "
             "올린 뒤 그 글의 주소를 쪽지의 «올린 글 주소» 칸에 적고 [올렸습니다] 를 누릅니다.\n"
-            "2) «PC 할 일» 이 있으면 하나만 골라, 적힌 계정으로 적힌 지시대로 하고, 결과를 «결과» 칸에 붙여 [결과 보내기] 를 누릅니다. "
+            "2) «PC 할 일» 이 있으면 위에서부터 차례로(한 번에 3개까지), 적힌 계정으로 적힌 지시대로 하고, 결과를 «결과» 칸에 붙여 [결과 보내기] 를 누릅니다. "
             "못 하면 까닭을 적고 [못 했습니다] 를 누릅니다.\n쪽지에 없는 일은 하지 않습니다. 할 것이 없으면 그대로 끝냅니다.")
 
 
@@ -787,8 +800,108 @@ def provider_list(ctx: Ctx) -> str:
             f'{lines}</div>{dialogs}')
 
 
+JOB_WORD = {"todo": ("warn", "PC 를 기다리는 중"), "done": ("ok", "끝남"), "failed": ("bad", "못 함")}
+
+
+def waiting_card(ctx: Ctx) -> str:
+    """내 PC 에 맡긴 일이 어디까지 갔는지. 기다리는 것이 있으면 화면이 알아서 새로 고친다."""
+    store = ctx.store
+    if Store.server_ai():
+        return ""
+    jobs = store.recent_pc_jobs(6)
+    if not jobs:
+        return ""
+    waiting = sum(1 for j in jobs if j["status"] == "todo")
+    tone, text = runner.pc_state(store)
+    rows = ""
+    for j in jobs:
+        jt, word = JOB_WORD.get(j["status"], ("", j["status"]))
+        rows += (f'<div class="row" style="padding:6px 0"><span class="grow small" style="overflow-wrap:anywhere">'
+                 f'{e(j["title"][:80])}<br><span class="muted">{e(j["provider"])} · {e(j["created"][5:])}</span></span>'
+                 f'<span class="badge {jt}">{word}</span></div>')
+    head = (f'내 PC 가 가져가면 답이 옵니다 — 기다리는 일 {waiting}건' if waiting else "내 PC 에 맡긴 일")
+    return (f'<div class="card" id="waiting" {"data-refresh=20" if waiting else ""}><h2 style="margin:0 0 4px">{head}</h2>'
+            f'<p class="small"><span class="dot {tone}"></span> {e(text)}'
+            + (' · 이 화면은 20초마다 새로 고쳐집니다' if waiting else '') + f'</p>{rows}</div>')
+
+
+def aside_steps(ctx: Ctx, box: str) -> str:
+    """Aside 에 붙일 문구와 상태 한 줄."""
+    hook = ctx.doors.get("hook", "")
+    tone, text = runner.pc_state(ctx.store)
+    no_hook = "" if hook else ('<p class="banner warn">서버에 PC 문이 아직 없어 문구의 주소 자리가 비어 있습니다. '
+                               '서버를 맡은 분께 알려 주세요(<code>bash deploy/루틴허브.sh</code>).</p>')
+    return (f'<textarea class="hide" id="{box}">{e(aside_text(hook))}</textarea>'
+            f'<div class="check done"><span class="mark"></span><div class="grow"><b>1. 문구를 복사합니다</b> '
+            f'<button type="button" class="btn sm primary" data-copy="#{box}">Aside 루틴 문구 복사</button></div></div>'
+            '<div class="check"><span class="mark"></span><div class="grow"><b>2. 내 PC 의 Aside 에서 루틴을 하나 만들어 붙여 넣습니다</b>'
+            '<br><span class="small muted">되풀이(예: 10분마다)로 맞춰 두면 여기서 시킨 일을 알아서 가져갑니다.</span></div></div>'
+            f'{no_hook}<p style="margin:10px 0 0"><span class="dot {tone}"></span> {e(text)}</p>'
+            '<p class="help">문구 안의 주소는 비밀번호와 같습니다. Aside 말고 다른 곳(채팅·메일)에는 붙이지 마세요.</p>')
+
+
+def my_pc_card(ctx: Ctx) -> str:
+    """고객 화면 — 자기 PC 의 Aside 를 붙이는 곳."""
+    return ('<div class="card" id="mypc"><h2 style="margin:0 0 4px">내 PC 연결</h2>'
+            '<p class="help">여기서 시킨 일은 <b>내 PC 의 Aside</b> 가 가져가서, 내가 로그인해 둔 구독 계정으로 합니다. '
+            'PC 와 Aside 가 켜져 있을 때만 처리됩니다.</p>' + aside_steps(ctx, "aside-mine") + '</div>')
+
+
+PC_PICKS = ("claude", "chatgpt", "gemini", "grok", "perplexity", "nanobanana")
+
+
+def pc_connect(ctx: Ctx) -> str:
+    """PC 전용 연결 화면 — 내 PC 의 Aside 하나, 그리고 (원하면) 어느 구독으로 시킬지."""
+    store = ctx.store
+    real_pc = [p for p in store.providers() if not p["example"] and p["connect"] == "pc" and p["enabled"]]
+    if not real_pc:
+        first = ('<div class="card"><div class="prow" style="border:0"><span class="logo" style="background:#6d5bd0">A</span>'
+                 '<div class="grow"><b>내 PC 의 Aside</b><br><span class="small muted"><span class="dot"></span> 연결 안 됨</span></div>'
+                 + form(ctx, "connect_pc", "connect", '<input type="hidden" name="brand" value="aside">'
+                        '<button class="btn primary big">연결</button>', 'class="inline"') + '</div>'
+                 '<p class="help">누르면 바로 다음에 Aside 에 붙일 문구가 나옵니다. 연결 코드도 결제 등록도 필요 없습니다 — '
+                 '일은 내 PC 의 Aside 가 내가 로그인해 둔 구독 계정으로 합니다.</p></div>')
+    else:
+        first = ('<div class="card"><div class="row"><span class="logo" style="background:#6d5bd0">A</span>'
+                 '<h2 class="grow" style="margin:0">내 PC 의 Aside</h2></div>' + aside_steps(ctx, "aside-main") + '</div>')
+    lines = ""
+    for key in PC_PICKS:
+        brand = BRANDS[key]
+        rows = [p for p in brand_rows(store, brand) if p["connect"] == "pc"]
+        jobs = "·".join(task_chip(t).split(" ", 1)[1] for t in brand.tasks)
+        if rows:
+            state = '<span class="dot ok"></span> 이 구독으로 시킵니다'
+            button = form(ctx, "provider_delete", "connect", f'<input type="hidden" name="id" value="{rows[0]["id"]}">'
+                          '<button class="btn sm" data-twice="정말 뺄까요?">빼기</button>', 'class="inline"')
+        else:
+            state = f'<span class="muted">{e(jobs)}</span>'
+            button = form(ctx, "connect_pc", "connect", f'<input type="hidden" name="brand" value="{key}">'
+                          '<button class="btn sm">쓰기</button>', 'class="inline"')
+        lines += (f'<div class="prow"><span class="logo" style="background:{brand.color}">{e(brand.logo)}</span>'
+                  f'<div class="grow"><b>{e(brand.name)}</b><br><span class="small">{state}</span></div>{button}</div>')
+    picks = ('<details class="card"><summary><b>어느 구독으로 시킬까요</b> <span class="small muted">고르지 않아도 됩니다 — '
+             'Aside 가 알아서 합니다</span></summary>'
+             '<p class="help">구독이 있는 AI 를 [쓰기] 로 고르면, 그 AI 가 잘하는 일은 Aside 가 그 사이트에 로그인된 내 계정으로 시킵니다. '
+             '여럿을 고르면 일마다 자동으로 나눕니다.</p>' + lines + '</details>')
+    note = ('<p class="help" style="margin:4px 2px 14px">서버는 AI 회사를 직접 부르지 않습니다 — 추가 비용이 없습니다. '
+            '대신 <b>PC 와 Aside 가 켜져 있을 때만</b> 일이 처리되고, 답은 Aside 가 다녀간 뒤에 옵니다. '
+            '구독의 사용 한도에 닿으면 그만큼 늦어집니다.</p>')
+    out = [first, note, picks]
+    if ctx.who.role == OWNER and not ctx.door:
+        out.append('<details class="card"><summary><b>Claude 에게 말로 시키기</b> <span class="small muted">Claude 대화창에 연결</span></summary>'
+                   f'{claude_card(ctx)}</details>')
+    cards = "".join(provider_card(ctx, p) for p in store.providers() if p["connect"] == "pc")
+    if cards:
+        out.append('<details class="card" id="advanced"><summary><b>고급</b> <span class="small muted">계정마다 세부 지시·한도 · 담당 직접 정하기 '
+                   '(만지지 않아도 됩니다)</span></summary>'
+                   f'<div class="grid two" style="margin-top:12px">{cards}</div>{duty_card(ctx)}</details>')
+    return "".join(out)
+
+
 def connect(ctx: Ctx) -> str:
     store = ctx.store
+    if not Store.server_ai():
+        return pc_connect(ctx)
     out = [provider_list(ctx)]
     if ctx.who.role == OWNER and not ctx.door:
         out.append(f'<details class="card"><summary><b>Claude·Aside 도우미</b> <span class="small muted">말로 시키기 · 내 PC 가 일을 가져가게 하기</span></summary>'
@@ -898,12 +1011,12 @@ TROUBLE = [
     ("글이 블로그에 안 올라가요", "이 프로그램은 글을 올리지 않습니다. «발행 대기» 에서 [제목 복사]·[본문 복사] 로 직접 올리고 "
      "[올렸어요] 를 눌러 주세요.", "client"),
     ("기록에 «놓침» 이 있어요", "서버가 쉬던 동안 지나간 때입니다. 밀린 것을 몰아서 돌리지 않고 가장 최근 것 하나만 돌립니다.", "client"),
-    ("연결 줄이 빨갛게 나와요", "까닭이 그 줄에 적혀 있습니다(연결 코드가 틀림 · 한도 0 · 결제 미등록 · 인터넷 문제). "
-     "[다시 붙여 넣기] 를 눌러 새로 복사한 연결 코드를 넣어 보세요.", "manager"),
-    ("연결 코드가 뭔가요", "그 AI 회사가 내 계정에 주는 비밀번호 같은 것입니다(그 회사 화면에서는 «API key» 라고 부릅니다). "
-     "연결 창의 [… 에서 연결 코드 만들기] 를 누르면 만드는 화면이 열립니다. 채팅이나 메일에는 붙이지 마세요.", "manager"),
-    ("구독만 있는데 서버에 바로 연결은 안 되나요", "구독 로그인을 서버에서 대신 쓰는 것은 그 회사 약관이 허용하지 않을 수 있어 만들지 않았습니다. "
-     "구독은 «내 PC 의 Aside» 가 일을 가져가서 대신 하는 방식으로 연결합니다.", "manager"),
+    ("왜 답이 바로 안 오나요", "서버는 AI 를 직접 부르지 않고 «할 일» 로 적어 둡니다. 내 PC 의 Aside 가 가져가서 "
+     "내 구독 계정으로 하고 결과를 돌려주면 그때 답이 보입니다. PC 와 Aside 가 켜져 있어야 합니다.", "client"),
+    ("«내 PC 가 일을 가져가지 않고 있어요» 가 떠요", "PC 가 꺼져 있거나, Aside 루틴이 되풀이로 맞춰져 있지 않거나, "
+     "Aside 에 붙인 문구가 옛것입니다. 연결 화면(고객은 홈의 «내 PC 연결»)에서 문구를 다시 복사해 붙여 넣어 보세요.", "client"),
+    ("API 키로 서버에 바로 연결은 안 되나요", "쓴 만큼 돈이 드는 방식이라 꺼 두었습니다. 지금은 구독 계정만 씁니다. "
+     "구독 로그인을 서버에서 대신 쓰는 것도 그 회사 약관이 허용하지 않을 수 있어 만들지 않았습니다.", "manager"),
     ("다른 AI 가 답했어요", "맡은 AI 가 한도에 닿았거나 막혀서 다음 연결된 AI 로 자동으로 넘어간 것입니다. 기록의 «자세히» 에 까닭이 적힙니다.", "manager"),
     ("루틴 카드에 «맡을 AI 없음» 이 떠요", "그 일을 할 수 있는 AI 가 연결돼 있지 않습니다. 연결 화면에서 AI 를 [연결] 해 주세요 "
      "(그림은 나노바나나, 동영상은 아직 서버에서 만들지 않습니다).", "manager"),
@@ -923,10 +1036,8 @@ def help_page(ctx: Ctx) -> str:
                       for q, a, who in TROUBLE if manage or who == "client")
     hand = "".join(f'<div class="item"><b>{e(t)}</b><p class="help">{e(w)}</p></div>' for t, w in BY_HAND)
     if manage:
-        hand += ('<div class="item"><b>AI 키 받기</b><p class="help">키는 각 AI 회사의 내 계정에서만 만들 수 있습니다. '
-                 '받은 키는 연결 화면에 붙여 넣으면 잠가서 보관하고, 다시 보여 주지 않습니다.</p></div>'
-                 '<div class="item"><b>구독 계정으로 하는 일</b><p class="help">구독만 있는 AI 는 서버가 부를 수 없습니다. '
-                 '«승인·발행» 아래의 «내 구독 계정으로 할 일» 에 쌓이면 직접, 또는 Aside 가 대신 합니다.</p></div>')
+        hand += ('<div class="item"><b>Aside 가 못 한 일</b><p class="help">일은 내 PC 의 Aside 가 구독 계정으로 합니다. '
+                 'Aside 가 못 하면 «승인·발행» 아래의 «내 구독 계정으로 할 일» 에서 시킬 말을 복사해 직접 시키고 결과를 붙여도 됩니다.</p></div>')
     return (f'<div class="card"><div class="row"><h2 class="grow" style="margin:0">자동 실행</h2>'
             f'<span class="badge {tone}"><span class="dot {tone}"></span> {e(text)}</span></div>'
             '<p class="help">켜 둔 루틴은 정한 때에 알아서 돕니다. 1분마다 돌 차례인지 확인합니다.</p></div>'
