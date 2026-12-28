@@ -9,8 +9,16 @@
 # 비밀번호는 화면·명령 기록·저장소에 남기지 않는다(환경변수로만 파이썬에 넘긴다).
 set -euo pipefail
 
-SERVICE="${SERVICE:-cash-flow}"
-REGION="${REGION:-us-central1}"
+SERVICE="${CF_SERVICE:-cash-flow}"
+# 대시보드 주소 «cash-flow-….-uc.a.run.app» 의 uc = us-central1. Cloud Shell 에 따로 잡혀 있을 수 있는
+# REGION 환경변수는 따라가지 않는다(다른 지역을 보면 «못 찾았습니다» 가 난다).
+REGION="${CF_REGION:-us-central1}"
+if [ -z "$(gcloud config get-value project 2>/dev/null)" ]; then
+  echo "gcloud 프로젝트가 정해져 있지 않습니다. 대시보드가 있는 프로젝트를 고르세요:"
+  gcloud projects list --format='table(projectId,name)' 2>/dev/null || true
+  echo "→ gcloud config set project <위 표의 PROJECT_ID>  후 다시 실행"
+  exit 1
+fi
 SECRET_NAME="${KEYSERVER_SECRET:-keyserver-password}"
 
 json="$(gcloud run services describe "$SERVICE" --region="$REGION" --format=json)" || {
