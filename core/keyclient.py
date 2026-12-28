@@ -33,6 +33,13 @@ from typing import Any
 __all__ = ["KeyServer", "KeyServerError", "from_env", "admin_page_url",
            "key_console_url", "url_problem", "env_problem", "SELF_SERVED"]
 
+#: 키 서버가 비밀번호를 거절했을 때 화면에 보일 말.
+UNAUTHORIZED_HELP = (
+    "관리자 비밀번호가 맞지 않습니다 — 대시보드의 KEYSERVER_PASSWORD 가 키 서버(앱스 스크립트) "
+    "스크립트 속성의 ADMIN_PASSWORD 와 다릅니다. Cloud Shell 에서 "
+    "`bash deploy/키서버점검.sh --고치기` 로 맞춰 주세요(비밀번호는 화면에 안 보이게 입력받습니다)"
+)
+
 #: 서버가 느릴 때 화면이 영영 안 돌아오지 않게.
 TIMEOUT = 25.0
 
@@ -93,6 +100,11 @@ class KeyServer:
             ) from exc
 
         if not data.get("ok"):
+            if data.get("reason") == "unauthorized":
+                # 키 서버는 «관리자 비밀번호가 필요합니다» 라고만 한다. 이 대시보드에서
+                # 그 말이 뜨는 까닭은 하나뿐이다 — 우리가 들고 있는 비밀번호가 키 서버의
+                # ADMIN_PASSWORD 와 다르다. 무엇을 고칠지까지 말해 준다.
+                raise KeyServerError(UNAUTHORIZED_HELP)
             raise KeyServerError(data.get("message") or f"키 서버가 거절했습니다: {data.get('reason')}")
         return data
 

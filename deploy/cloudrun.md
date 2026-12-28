@@ -171,6 +171,17 @@ gcloud run services update cash-flow --region us-central1 \
 
 지금은 `--update-` 를 쓰고, 올린 뒤에 키 서버가 연결돼 있는지 확인해 말해 줍니다.
 
+### «키 서버: 관리자 비밀번호가 필요합니다» 가 뜰 때
+
+접속키 발급·메일 발송이 이 말로 막히면, 대시보드가 들고 있는 `KEYSERVER_PASSWORD` 가
+키 서버(앱스 스크립트) 스크립트 속성의 `ADMIN_PASSWORD` 와 **다른** 것입니다(그 말이 나오는 길은 이것 하나).
+Cloud Shell 에서:
+
+```
+bash deploy/키서버점검.sh            # 맞는지 확인만
+bash deploy/키서버점검.sh --고치기    # ADMIN_PASSWORD 를 안 보이게 입력 → 키 서버에 먼저 시험 → 맞으면 비밀값에 넣고 다시 띄움
+```
+
 ### 이 둘은 다릅니다
 
 한 번 데였습니다. 코드를 고쳐 저장소에 올린 뒤 `services update` 만 돌렸더니,

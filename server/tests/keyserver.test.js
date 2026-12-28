@@ -72,6 +72,17 @@ test('ADMIN_PASSWORD 를 안 정해 두면 아무도 못 들어온다', () => {
   assert.strictEqual(srv.call({ action: 'adminList' }).ok, false);
 });
 
+test('스크립트 속성 값 앞뒤에 빈칸·줄바꿈이 딸려 들어가도 비밀번호가 맞는다', () => {
+  // 대시보드는 값을 다듬어 보낸다. 속성 쪽 빈칸 하나로 «관리자 비밀번호가 필요합니다» 가 나면 안 된다.
+  const srv = makeServer(Object.assign({}, PROPS, { ADMIN_PASSWORD: ' ' + PW + '\n' }));
+  assert.strictEqual(srv.call({ action: 'adminList', token: PW }).ok, true);
+  assert.strictEqual(srv.call({ action: 'adminList', token: PW + 'x' }).ok, false);
+  // 빈칸만 있는 값은 «안 정한 것» 과 같다.
+  const 빈 = makeServer(Object.assign({}, PROPS, { ADMIN_PASSWORD: '   ' }));
+  assert.strictEqual(빈.call({ action: 'adminList', token: '' }).ok, false);
+  assert.strictEqual(빈.call({ action: 'adminList', token: '   ' }).ok, false);
+});
+
 test('로그인하면 표를 주고, 그 표로 일을 볼 수 있다', () => {
   const srv = makeServer(PROPS);
   const login = srv.call({ action: 'adminLogin', password: PW });
