@@ -115,9 +115,9 @@ function ownerOnly(who) {
 }
 
 function passwordOk(given) {
-  var real = prop('ADMIN_PASSWORD');
+  var real = String(prop('ADMIN_PASSWORD')).trim();
   if (!real) { return false; }
-  return constantEquals(String(given), String(real));
+  return constantEquals(String(given).trim(), real);
 }
 
 function constantEquals(a, b) {

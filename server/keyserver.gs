@@ -749,9 +749,12 @@ function ownerOnly(who) {
 }
 
 function passwordOk(given) {
-  var real = prop('ADMIN_PASSWORD');
+  // 앞뒤 빈칸·줄바꿈은 떼고 견준다. 스크립트 속성에 붙여 넣을 때 빈칸이 딸려 들어가면,
+  // 대시보드(값을 다듬어 보냄)는 영영 «관리자 비밀번호가 필요합니다» 를 받는다.
+  // 비밀번호 가운데의 빈칸은 그대로 본다.
+  var real = String(prop('ADMIN_PASSWORD')).trim();
   if (!real) { return false; }   // 안 정했으면 아무도 못 들어온다
-  return constantEquals(String(given), String(real));
+  return constantEquals(String(given).trim(), real);
 }
 
 /** 길이만 보고 빨리 돌아가면 그것만으로 글자 수가 새어 나간다. */
