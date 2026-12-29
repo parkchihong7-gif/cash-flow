@@ -35,6 +35,14 @@ cd ~/maim && git pull && gcloud run deploy maim --source . --region=us-central1 
   `SNAPSHOT_KEY`(사용자가 등록함) — 없으면 빌드가 멈춘다. 시험은 `tests/conftest.py` 의 시험 전용 코드로 돈다.
 - **점검(check.py)**: 3번은 자체 설치형이라 체험 서버(`live.demo`) 주소를 본다. 2·4번 종료 코드 2 는 «주의»(실패 아님).
 
+### 접속키 발급·메일 «키 서버: 관리자 비밀번호가 필요합니다» (2026-12-29 해결)
+- 원인: 대시보드 비밀값 `keyserver-password`(Cloud Run 대시보드 «cash-flow», us-central1)와 키 서버(앱스 스크립트)
+  스크립트 속성 `ADMIN_PASSWORD` 가 달랐다. 키 서버 후보(`SIGNING_SECRET` 이 있는 앱스 스크립트 프로젝트)가 둘이라,
+  둘 다 같은 새 비밀번호로 바꾸고 `bash deploy/키서버점검.sh --고치기` 로 대시보드에 넣어 해결 — 사장님이 메일 발송까지 확인.
+- 다음에 또 나면: Cloud Shell `cd ~/cash-flow && bash deploy/키서버점검.sh` (확인) → `--고치기`.
+  키 서버 프로젝트는 스크립트 속성에 `SIGNING_SECRET` 이 있는 것(배포 관리 주소 대조보다 빠름). `ADMIN_TOKEN` 칸은 우리 코드가 안 읽는다.
+- Cloud Shell `~/cash-flow` 는 `claude/optimistic-edison-bxqjvv`(가장 최신, 17번 포함)에 있다 — `new-session-9lqy1t` 에서 배포하지 말 것.
+
 ## 검토 문서(아티팩트)
 - 블로그 카테고리 개편안: https://claude.ai/artifact/3bAgSSyMai7nA6F9heHPvD (v7, 사진 분리 후 페이지 32KB)
 - 원본은 그 아티팩트의 `src/page.txt`, `src/rounds/*.txt`. 새 회차를 더하려면
