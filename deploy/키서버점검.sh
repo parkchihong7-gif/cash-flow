@@ -14,10 +14,22 @@ SERVICE="${CF_SERVICE:-cash-flow}"
 # REGION 환경변수는 따라가지 않는다(다른 지역을 보면 «못 찾았습니다» 가 난다).
 REGION="${CF_REGION:-us-central1}"
 if [ -z "$(gcloud config get-value project 2>/dev/null)" ]; then
-  echo "gcloud 프로젝트가 정해져 있지 않습니다. 대시보드가 있는 프로젝트를 고르세요:"
-  gcloud projects list --format='table(projectId,name)' 2>/dev/null || true
-  echo "→ gcloud config set project <위 표의 PROJECT_ID>  후 다시 실행"
-  exit 1
+  # Cloud Shell 을 새로 열면 프로젝트 설정이 비어 있곤 한다. 대시보드가 있는 프로젝트를 스스로 찾는다.
+  echo "gcloud 프로젝트가 비어 있어 대시보드(«$SERVICE»)가 있는 프로젝트를 찾는 중…"
+  FOUND=""
+  for p in $(gcloud projects list --format='value(projectId)' 2>/dev/null); do
+    if gcloud run services describe "$SERVICE" --region="$REGION" --project="$p" --format='value(metadata.name)' >/dev/null 2>&1; then
+      FOUND="$p"; break
+    fi
+  done
+  if [ -z "$FOUND" ]; then
+    echo "못 찾았습니다. 대시보드가 있는 프로젝트를 직접 정해 주세요:"
+    gcloud projects list --format='table(projectId,name)' 2>/dev/null || true
+    echo "→ gcloud config set project <위 표의 PROJECT_ID>  후 다시 실행"
+    exit 1
+  fi
+  gcloud config set project "$FOUND" >/dev/null 2>&1
+  echo "찾았습니다: $FOUND (이 프로젝트로 정해 두었습니다)"
 fi
 SECRET_NAME="${KEYSERVER_SECRET:-keyserver-password}"
 
