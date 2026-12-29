@@ -105,9 +105,14 @@ echo
 echo "앱스 스크립트 → ⚙ 프로젝트 설정 → 스크립트 속성 의 ADMIN_PASSWORD 값을 붙여 넣으세요 (화면에 안 보입니다)."
 IFS= read -rs -p "ADMIN_PASSWORD: " NEW_PW; echo
 [ -n "$NEW_PW" ] || { echo "비었습니다. 그만둡니다."; exit 1; }
+# 붙여 넣은 값에 딸려 온 앞뒤 빈칸 때문에 헷갈리지 않게, 받은 글자 수를 보여 준다(값은 안 보인다).
+TRIM_LEN="$(KS_PW="$NEW_PW" python3 -c 'import os; print(len(os.environ["KS_PW"].strip()))')"
+echo "  받은 글자 수: ${#NEW_PW}자 (앞뒤 빈칸 빼면 ${TRIM_LEN}자) — 스크립트 속성의 값 글자 수와 같은지 보세요."
 RES="$(try_pw "$NEW_PW")"
 if [ "$RES" != "맞음" ]; then
-  echo "❌ 키 서버가 이 비밀번호도 받지 않습니다($RES). 스크립트 속성 값을 다시 복사해 주세요. 아무것도 안 바꿨습니다."
+  echo "❌ 키 서버가 이 비밀번호도 받지 않습니다($RES). 아무것도 안 바꿨습니다."
+  echo "   가장 흔한 까닭: 대시보드가 쓰는 키 서버(주소 ${KS_URL:0:55}…)와 값을 복사한 앱스 스크립트 프로젝트가 다릅니다."
+  echo "   그 프로젝트의 [배포] → [배포 관리] 웹 앱 주소가 위 주소와 같은지 보세요."
   exit 1
 fi
 echo "✅ 키 서버가 받습니다. 대시보드 비밀 저장소에 넣습니다."
