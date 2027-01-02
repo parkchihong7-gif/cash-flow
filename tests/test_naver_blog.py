@@ -384,6 +384,10 @@ def test_setup_helper_page_is_public_and_filled(monkeypatch):
     assert "console.cloud.google.com/?cloudshell=true" in r.text
     assert "console.cloud.google.com/freetrial" in r.text and 'id="billing-ok"' in r.text      # 2단계 결제 계정
     assert r.text.index('id="s2"') < r.text.index('id="s4"') and 'id="copy-btn" type="button" disabled' in r.text
+    # 실제 설치에서 막힌 곳(2027-01-02): 2단계 인증 · 승인 창이 다시 뜸 · Gemini 키는 무료 등급 프로젝트에서
+    assert "2단계 인증" in r.text and "enable-mfa" in r.text and "시크릿 창" in r.text
+    assert "mfa-requirement" in r.text and "다시</b> 뜹니다" in r.text
+    assert "402" in r.text and "prepayment credits are depleted" in r.text and "결제가 연결되지 않은" in r.text
     assert c.get("/c/naver-blog/setup/maim-AAAA", follow_redirects=False).status_code == 404
     assert c.get("/c/naver-blog/setup/other-aero53", follow_redirects=False).status_code == 404
 
@@ -395,7 +399,15 @@ def test_setup_script_is_valid_bash_and_safe_to_rerun(tmp_path):
     s = 서버만들기명령(program, server="maim-aero53", keyserver_url="https://x.example/exec")
     assert s.startswith("(") and s.rstrip().endswith(")")         # 하위 셸 — 실패해도 검은 창이 안 닫힌다
     assert "{{" not in s and "S=maim-aero53" in s and "KEYSERVER_PROGRAM=naver-blog" in s
-    assert "|| gcloud storage buckets create" in s and "services describe $S" in s   # 두 번 붙여넣어도 안전
+    assert "|| retry gcloud storage buckets create" in s and "services describe $S" in s   # 두 번 붙여넣어도 안전
+    assert "latestReadyRevisionName" in s                          # 세우다 실패해 이름만 남은 서버는 다시 세운다
+    assert s.count("retry gcloud") == 4 and "sleep 90" in s        # 구글이 아직 모를 때 기다렸다 다시
+    assert "기능을 켜지 못해 멈췄습니다" in s and s.count("new_project_help") == 3
+    for line in s.splitlines():                                    # 관리 비밀번호가 든 작업 내용을 화면에 찍지 않는다
+        if line.lstrip().startswith(("gcloud scheduler jobs update", "retry gcloud scheduler jobs create")):
+            assert line.rstrip().endswith(">/dev/null")
+    assert "jobs update http" in s and "--update-headers" in s     # 다시 세우면 주소·암호를 맞춘다
+    assert '"writable":true' in s and s.index("api/health") < s.index("🎉 완료")   # 서버가 답한 뒤에만 «완료»
     assert "--quiet" in s and "--concurrency=80" in s and "--max-instances=1" in s
     f = tmp_path / "s.sh"; f.write_text(s, encoding="utf-8")
     assert subprocess.run(["bash", "-n", str(f)]).returncode == 0
