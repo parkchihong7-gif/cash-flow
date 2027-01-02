@@ -17,11 +17,23 @@ if [ -z "$P" ]; then
   fi
   gcloud config set project $P
 fi
-if [ "$(gcloud billing projects describe $P --format='value(billingEnabled)' 2>/dev/null)" != "True" ]; then
+# 결제 상태를 **읽을 수 있을 때만** 손댄다. 못 읽으면(그 프로젝트 결제를 다른 계정이 관리) 이미 연결된
+# 것을 억지로 바꾸려다 «permission denied» 로 멈추므로, 건드리지 않고 넘어간다.
+BILL=$(gcloud billing projects describe $P --format='value(billingEnabled)' 2>/dev/null || echo "모름")
+if [ "$BILL" != "True" ] && [ "$BILL" != "모름" ]; then
   # 서버를 세우려면 결제 계정이 연결돼 있어야 한다(무료 한도 안이라 거의 0원). 있으면 이어 주고, 없으면 만들 곳을 알려 준다.
   BA=$(gcloud billing accounts list --filter=open=true --format='value(name)' --limit=1 2>/dev/null)
   if [ -n "$BA" ]; then
-    echo "▶ 0/5 결제 계정 연결"; gcloud billing projects link $P --billing-account=${BA##*/}
+    echo "▶ 0/5 결제 계정 연결"
+    gcloud billing projects link $P --billing-account=${BA##*/} || {
+      echo ""
+      echo "⚠ 이 프로젝트($P)에는 결제를 이을 권한이 없어 멈췄습니다 (서버는 아직 안 만들어졌습니다)."
+      echo "   이 구글 계정($(gcloud config get-value account 2>/dev/null))이 만든 새 프로젝트로 하면 됩니다. 아래 두 줄을 붙여 넣은 뒤,"
+      echo "   이 명령을 **그대로 다시 붙여넣기** 하세요:"
+      NEWP=$S-$(openssl rand -hex 2)
+      echo "      gcloud projects create $NEWP --name=blog-posting"
+      echo "      gcloud config set project $NEWP"
+      false; }
   else
     echo ""
     echo "⚠ 이 구글 계정에 결제 계정이 없어 여기서 멈췄습니다 (서버는 아직 안 만들어졌습니다)."
